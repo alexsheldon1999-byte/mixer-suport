@@ -65,7 +65,7 @@ def admin_token(
         ADMIN_SESSION_COOKIE,
         token,
         httponly=True,
-        secure=settings.environment.lower() not in {"local", "test"},
+        secure=settings.admin_cookie_secure,
         samesite="lax",
         max_age=8 * 3600,
         path="/",

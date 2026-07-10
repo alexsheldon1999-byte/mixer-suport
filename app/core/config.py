@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     admin_jwt_secret: str = "change-me-in-production"
     admin_support_password: str = "support"
     admin_broadcast_password: str = "broadcast"
+    admin_cookie_secure: bool = False
 
     @model_validator(mode="after")
     def require_real_admin_secrets_in_production(self) -> "Settings":

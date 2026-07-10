@@ -57,6 +57,22 @@ def test_admin_login_sets_httponly_cookie_without_returning_token() -> None:
     cookie = response.headers["set-cookie"]
     assert "admin_session=" in cookie
     assert "HttpOnly" in cookie
+    assert "Secure" not in cookie
+
+
+def test_admin_login_can_set_secure_cookie() -> None:
+    settings = _settings(
+        environment="local",
+        admin_jwt_secret="j" * 32,
+        admin_support_password="support-password",
+        admin_broadcast_password="broadcast-password",
+        admin_cookie_secure=True,
+    )
+    response = Response()
+
+    admin_token(LoginPayload(username="support", password="support-password"), response, settings)
+
+    assert "Secure" in response.headers["set-cookie"]
 
 
 def test_admin_api_accepts_cookie_session_without_authorization_header() -> None:
