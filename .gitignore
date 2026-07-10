@@ -9,3 +9,8 @@ data/
 secrets/
 my-project-mikser-*.json
 *.service-account.json
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+frontend/vite.config.js
+frontend/vite.config.d.ts

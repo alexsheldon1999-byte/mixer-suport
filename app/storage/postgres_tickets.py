@@ -220,6 +220,27 @@ class PostgresTicketRepository:
             ).fetchone()
             return int(row["count"])
 
+    def purge_expired_previews(self, max_age_seconds: int = 86400, limit: int = 100) -> list[dict]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                with deleted as (
+                    delete from tickets
+                    where id in (
+                        select id from tickets
+                        where status = 'preview'
+                          and created_at_utc < now() - (%s * interval '1 second')
+                        order by id
+                        limit %s
+                    )
+                    returning id, support_group_message_id
+                )
+                select id, support_group_message_id from deleted
+                """,
+                (max_age_seconds, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_by_id(self, ticket_id: int) -> Ticket | None:
         return self._one("select * from tickets where id = %s", (ticket_id,))
 
@@ -371,6 +392,25 @@ class PostgresTicketRepository:
             "select * from tickets where status = 'closed' and sheets_synced = false order by id limit %s",
             (limit,),
         )
+
+    def get_overdue_panel_tickets(self, overdue_seconds: int = 86400) -> list[Ticket]:
+        return self._many(
+            """
+            select * from tickets
+            where status not in ('preview', 'closed') and ticket_code <> ''
+              and created_at_utc < now() - (%s * interval '1 second')
+            order by id
+            """,
+            (overdue_seconds,),
+        )
+
+    def get_ticket_messages(self, ticket_id: int) -> list[dict]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "select * from ticket_messages where ticket_id = %s order by created_at_utc",
+                (ticket_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_open_panel_tickets(self, limit: int = 300) -> list[Ticket]:
         return self._many(

@@ -35,13 +35,25 @@ class GoogleSheetsClient:
             credentials = Credentials.from_service_account_file(str(credentials_path), scopes=scopes)
         else:
             raise ValueError("Either GOOGLE_CREDENTIALS_JSON or GOOGLE_CREDENTIALS_PATH must be configured")
-        self.service = build("sheets", "v4", credentials=credentials, cache_discovery=False)
+        self._credentials = credentials
         self.spreadsheet_id = spreadsheet_id
         self.append_range = append_range
         self.sheet_name = sheet_name
         self.tickets_sheet_name = tickets_sheet_name
         self.tickets_append_range = f"{tickets_sheet_name}!A:J"
         self._tickets_sheet_id: int | None = None
+
+    @property
+    def service(self):
+        if hasattr(self, "_service_override"):
+            return self._service_override
+        # ponytail: fresh httplib2 connection per call — prevents SSL heap corruption
+        # (free(): corrupted unsorted chunks) from connection reuse under load.
+        return build("sheets", "v4", credentials=self._credentials, cache_discovery=False)
+
+    @service.setter
+    def service(self, value: Any) -> None:
+        self._service_override = value
 
     @retry(
         retry=retry_if_exception_type(Exception),
@@ -155,6 +167,8 @@ class GoogleSheetsClient:
         filled_rows = len(col_f[0]) if col_f else 0
         next_row = max(filled_rows + 1, 2)  # at minimum row 2 (after header)
 
+        self._ensure_sheet_rows(next_row)
+
         range_name = f"{self.tickets_sheet_name}!A{next_row}"
         (
             self.service.spreadsheets()
@@ -169,6 +183,34 @@ class GoogleSheetsClient:
         )
         logger.info("ticket row written to sheets", extra={"_range": range_name, "_row": next_row})
         return next_row
+
+    def _ensure_sheet_rows(self, min_rows: int) -> None:
+        """Expand Tickets sheet if its grid has fewer rows than min_rows."""
+        sheet_id = self._get_tickets_sheet_id()
+        info = (
+            self.service.spreadsheets()
+            .get(spreadsheetId=self.spreadsheet_id, fields="sheets.properties")
+            .execute()
+        )
+        for s in info.get("sheets", []):
+            if s["properties"]["sheetId"] == sheet_id:
+                row_count = s["properties"]["gridProperties"]["rowCount"]
+                if min_rows > row_count:
+                    extra = min_rows - row_count + 1000
+                    (
+                        self.service.spreadsheets()
+                        .batchUpdate(
+                            spreadsheetId=self.spreadsheet_id,
+                            body={"requests": [{"appendDimension": {
+                                "sheetId": sheet_id,
+                                "dimension": "ROWS",
+                                "length": extra,
+                            }}]},
+                        )
+                        .execute()
+                    )
+                    logger.info("tickets sheet expanded", extra={"_added_rows": extra, "_new_min": row_count + extra})
+                break
 
     @retry(
         retry=retry_if_exception_type(Exception),

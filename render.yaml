@@ -61,3 +61,9 @@ services:
         sync: false
       - key: GOOGLE_CREDENTIALS_JSON
         sync: false
+      - key: ADMIN_JWT_SECRET
+        sync: false
+      - key: ADMIN_SUPPORT_PASSWORD
+        sync: false
+      - key: ADMIN_BROADCAST_PASSWORD
+        sync: false

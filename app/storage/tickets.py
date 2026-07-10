@@ -357,6 +357,27 @@ class TicketRepository:
             ).fetchall()
             return [Ticket(dict(r)) for r in rows]
 
+    def get_overdue_panel_tickets(self, overdue_seconds: int = 86400) -> list[Ticket]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tickets
+                WHERE status NOT IN ('preview', 'closed') AND ticket_code != ''
+                  AND (julianday('now') - julianday(created_at_utc)) * 86400 > ?
+                ORDER BY id
+                """,
+                (overdue_seconds,),
+            ).fetchall()
+            return [Ticket(dict(r)) for r in rows]
+
+    def get_ticket_messages(self, ticket_id: int) -> list[dict]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM ticket_messages WHERE ticket_id = ? ORDER BY created_at_utc",
+                (ticket_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_open_panel_tickets(self, limit: int = 300) -> list[Ticket]:
         with self.db.connect() as conn:
             rows = conn.execute(

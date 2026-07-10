@@ -403,6 +403,20 @@ class TicketService:
         finally:
             self._panel_close_lock.release()
 
+    def close_all_overdue(self, overdue_seconds: int = 86400) -> list[int]:
+        if not self._panel_close_lock.acquire(blocking=False):
+            raise TicketCloseBusyError("another close operation is already running")
+        try:
+            tickets = self.tickets.get_overdue_panel_tickets(overdue_seconds)
+            closed_ids = []
+            for ticket in tickets:
+                result = self._close_from_panel_locked(ticket.id, closed_by=0)
+                if result:
+                    closed_ids.append(ticket.id)
+            return closed_ids
+        finally:
+            self._panel_close_lock.release()
+
     def _close_from_panel_locked(self, ticket_id: int, closed_by: int = 0) -> Ticket | None:
         ticket = self.tickets.get_by_id(ticket_id)
         if not ticket:
@@ -472,6 +486,19 @@ class TicketService:
             except Exception as exc:
                 logger.error("ticket initial sheets backfill failed", extra={"_ticket_id": ticket.id, "_error": str(exc)})
         return synced
+
+    def purge_expired_previews(self, max_age_seconds: int = 86400) -> int:
+        deleted = self.tickets.purge_expired_previews(max_age_seconds)
+        for row in deleted:
+            msg_id = row.get("support_group_message_id")
+            if msg_id and self.support_group_chat_id:
+                try:
+                    self.sender.delete_message(self.support_group_chat_id, msg_id)
+                except Exception as exc:
+                    logger.warning("could not delete preview tg message", extra={"_msg_id": msg_id, "_error": str(exc)})
+        if deleted:
+            logger.info("expired previews purged", extra={"_count": len(deleted)})
+        return len(deleted)
 
     def check_stale_tickets(self) -> int:
         if not self.support_topic_warnings:

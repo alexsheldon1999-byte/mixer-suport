@@ -1,11 +1,15 @@
 from contextlib import asynccontextmanager
 import asyncio
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.dependencies import get_database, get_ingest_service, get_ticket_service
 from app.api.routes import router
+from app.api.admin import router as admin_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 
@@ -65,11 +69,9 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(title="Telegram Community Logger", version="0.1.0", lifespan=lifespan)
     app.include_router(router)
+    app.include_router(admin_router)
+    _mount_frontend(app)
     return app
-
-
-app = create_app()
-
 
 async def _ticket_alert_loop(interval_seconds: int) -> None:
     while True:
@@ -83,3 +85,27 @@ async def _ticket_alert_loop(interval_seconds: int) -> None:
             raise
         except Exception as exc:
             logger.warning("ticket alert loop failed", extra={"_error": str(exc)}, exc_info=True)
+
+
+def _mount_frontend(app: FastAPI) -> None:
+    dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    index_file = dist_dir / "index.html"
+    if not index_file.exists():
+        return
+
+    assets_dir = dist_dir / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+    favicon = dist_dir / "favicon.png"
+    if favicon.exists():
+        app.add_api_route("/favicon.png", lambda: FileResponse(favicon), methods=["GET"], include_in_schema=False)
+
+    def spa_index() -> FileResponse:
+        return FileResponse(index_file)
+
+    for path in ("/login", "/tickets", "/broadcast"):
+        app.add_api_route(path, spa_index, methods=["GET"], include_in_schema=False)
+
+
+app = create_app()

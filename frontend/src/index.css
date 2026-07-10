@@ -1,0 +1,107 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-bg font-sans text-ink antialiased;
+    font-synthesis-weight: none;
+    text-rendering: optimizeLegibility;
+  }
+  ::selection {
+    background: rgba(45, 234, 212, 0.24);
+  }
+  :focus-visible {
+    outline: 2px solid rgba(45, 234, 212, 0.6);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  /* dark scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #263039 transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: #263039;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: #33414e;
+    background-clip: padding-box;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+  }
+}
+
+@layer components {
+  .field {
+    @apply h-10 w-full rounded-ctl border border-line bg-bg/60 px-3 text-ink outline-none
+           transition-[border-color,box-shadow] placeholder:text-faint
+           focus:border-brand/70 focus:shadow-[0_0_0_3px_rgba(45,234,212,.12)];
+  }
+  .btn {
+    @apply inline-flex h-10 select-none items-center justify-center gap-2 rounded-ctl border px-4
+           text-sm font-semibold transition-all active:scale-[.98]
+           disabled:pointer-events-none disabled:opacity-45;
+  }
+  .btn-ghost {
+    @apply btn border-line bg-surface-2/40 text-muted hover:border-line hover:bg-surface-3 hover:text-ink;
+  }
+  .btn-brand {
+    @apply btn border-brand/40 bg-brand/10 text-brand hover:border-brand/70 hover:bg-brand/20;
+  }
+  .btn-solid {
+    @apply btn border-transparent bg-brand text-brand-ink shadow-[0_6px_20px_-8px_rgba(45,234,212,.6)]
+           hover:bg-brand-strong;
+  }
+  .btn-danger {
+    @apply btn border-coral/30 bg-coral/5 text-coral hover:border-coral/60 hover:bg-coral/10;
+  }
+  .btn-warn {
+    @apply btn border-amber/30 bg-amber/5 text-amber hover:border-amber/60 hover:bg-amber/10;
+  }
+  .surface {
+    @apply rounded-panel border border-line bg-surface shadow-card;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-2xs font-semibold uppercase;
+  }
+  /* loading skeleton shimmer */
+  .skel {
+    @apply relative overflow-hidden rounded bg-surface-2;
+  }
+  .skel::after {
+    content: "";
+    @apply absolute inset-0;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.06), transparent);
+    transform: translateX(-100%);
+    animation: shimmer 1.4s infinite;
+  }
+}
+
+@layer utilities {
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+}

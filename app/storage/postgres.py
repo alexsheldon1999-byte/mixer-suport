@@ -23,8 +23,12 @@ class PostgresDatabase:
         # Supabase schema is primarily managed by supabase/migrations, but Render
         # already has the database URL at runtime. Keep additive compatibility
         # migrations here so deploys do not break while a SQL migration is pending.
-        with self.connect() as conn:
-            conn.execute(f"alter table {self.schema}.tickets add column if not exists user_message_date_utc timestamptz")
+        try:
+            with self.connect() as conn:
+                conn.execute("SET LOCAL statement_timeout = '10000'")
+                conn.execute(f"alter table {self.schema}.tickets add column if not exists user_message_date_utc timestamptz")
+        except Exception:
+            pass
 
     @contextmanager
     def connect(self) -> Iterator[Any]:
@@ -63,7 +67,7 @@ class PostgresDatabase:
             import psycopg
             from psycopg.rows import dict_row
 
-            conn = psycopg.connect(self.database_url, row_factory=dict_row)
+            conn = psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=15)
             conn.execute(f"set search_path to {self.schema}, public")
             conn.commit()
             return conn

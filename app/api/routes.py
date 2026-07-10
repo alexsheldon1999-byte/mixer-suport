@@ -2,14 +2,14 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import Settings, get_settings
 from app.services.ingest import IngestService
 from app.services.ticket import TicketCloseBusyError, TicketService
 from app.api.dependencies import get_ingest_service, get_ticket_repository, get_ticket_service
-from app.api.tickets_ui import build_ticket_payload, render_ticket_panel_ui
+from app.api.tickets_ui import build_ticket_payload
 from app.models.domain import NormalizedMessage
 
 router = APIRouter()
@@ -120,20 +120,21 @@ def sync_pending(
     messages_synced = ingest.sync_pending_once()
     tickets_synced = ticket_svc.sync_closed_tickets()
     alerts_sent = ticket_svc.check_stale_tickets() if settings.ticket_alerts_enabled else 0
-    return {"ok": True, "messages_synced": messages_synced, "tickets_synced": tickets_synced, "alerts_sent": alerts_sent}
+    result = {"ok": True, "messages_synced": messages_synced, "tickets_synced": tickets_synced, "alerts_sent": alerts_sent}
+    purge_expired_previews = getattr(ticket_svc, "purge_expired_previews", None)
+    if purge_expired_previews:
+        result["previews_purged"] = purge_expired_previews()
+    return result
 
 
-@router.get("/internal/broadcast/direct/ui", response_class=HTMLResponse)
-def direct_broadcast_ui(settings: Settings = Depends(get_settings)) -> str:
-    _ensure_direct_broadcast_enabled(settings)
-    from app.api.broadcast_ui import render_direct_broadcast_ui
-
-    return render_direct_broadcast_ui(settings.telegram_webhook_secret_token)
+@router.get("/internal/broadcast/direct/ui", response_class=RedirectResponse)
+def direct_broadcast_ui() -> str:
+    return "/broadcast"
 
 
-@router.get("/internal/tickets/ui", response_class=HTMLResponse)
-def ticket_panel_ui(settings: Settings = Depends(get_settings)) -> str:
-    return render_ticket_panel_ui(settings.telegram_webhook_secret_token)
+@router.get("/internal/tickets/ui", response_class=RedirectResponse)
+def ticket_panel_ui() -> str:
+    return "/tickets"
 
 
 @router.get("/internal/tickets/open")

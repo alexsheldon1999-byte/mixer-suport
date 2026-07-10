@@ -9,3 +9,6 @@ data/
 secrets/
 .git/
 README.md
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/

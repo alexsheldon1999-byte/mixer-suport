@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -53,6 +53,24 @@ class Settings(BaseSettings):
     ticket_alert_threshold_seconds: int = 60
     ticket_alert_repeat_seconds: int = 1800
     ticket_alert_check_interval_seconds: int = 30
+
+    admin_jwt_secret: str = "change-me-in-production"
+    admin_support_password: str = "support"
+    admin_broadcast_password: str = "broadcast"
+
+    @model_validator(mode="after")
+    def require_real_admin_secrets_in_production(self) -> "Settings":
+        if self.environment.lower() in {"local", "test"}:
+            return self
+        weak_values = {
+            "ADMIN_JWT_SECRET": self.admin_jwt_secret == "change-me-in-production" or len(self.admin_jwt_secret) < 32,
+            "ADMIN_SUPPORT_PASSWORD": self.admin_support_password == "support" or len(self.admin_support_password) < 12,
+            "ADMIN_BROADCAST_PASSWORD": self.admin_broadcast_password == "broadcast" or len(self.admin_broadcast_password) < 12,
+        }
+        weak = [name for name, is_weak in weak_values.items() if is_weak]
+        if weak:
+            raise ValueError(f"production requires strong admin secrets: {', '.join(weak)}")
+        return self
 
     @field_validator("google_credentials_json", mode="before")
     @classmethod
