@@ -1,10 +1,10 @@
-export type Role = "support" | "broadcast";
+export type Role = "support";
 
 const ROLE_KEY = "admin_role";
 
 export function getRole(): Role | null {
   const role = sessionStorage.getItem(ROLE_KEY);
-  return role === "support" || role === "broadcast" ? role : null;
+  return role === "support" ? role : null;
 }
 
 export function setRole(role: Role) {
@@ -23,7 +23,7 @@ export async function restoreRole(): Promise<Role | null> {
       return null;
     }
     const data = await res.json();
-    const role = data.role === "support" || data.role === "broadcast" ? data.role : null;
+    const role = data.role === "support" ? data.role : null;
     if (role) setRole(role);
     else clearRole();
     return role;
@@ -33,8 +33,8 @@ export async function restoreRole(): Promise<Role | null> {
   }
 }
 
-export function homeFor(role: Role): string {
-  return role === "support" ? "/tickets" : "/broadcast";
+export function homeFor(_role: Role): string {
+  return "/tickets";
 }
 
 export async function logout() {

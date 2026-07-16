@@ -4,7 +4,6 @@ import { getRole, homeFor, restoreRole, type Role } from "./lib/auth";
 import RequireRole from "./components/RequireRole";
 import Login from "./pages/Login";
 import Tickets from "./pages/Tickets";
-import Broadcast from "./pages/Broadcast";
 
 function Home() {
   const [role, setRole] = useState<Role | null | undefined>(() => getRole() ?? undefined);
@@ -28,14 +27,6 @@ export default function App() {
         element={
           <RequireRole role="support">
             <Tickets />
-          </RequireRole>
-        }
-      />
-      <Route
-        path="/broadcast"
-        element={
-          <RequireRole role="broadcast">
-            <Broadcast />
           </RequireRole>
         }
       />

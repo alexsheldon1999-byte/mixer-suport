@@ -1,19 +1,6 @@
 from types import SimpleNamespace
 
-import pytest
-from fastapi import HTTPException
-
-from app.api.routes import _ensure_direct_broadcast_enabled, sync_pending
-
-
-def test_direct_broadcast_guard_returns_503_when_disabled() -> None:
-    settings = SimpleNamespace(direct_broadcast_enabled=False)
-
-    with pytest.raises(HTTPException) as exc:
-        _ensure_direct_broadcast_enabled(settings)  # type: ignore[arg-type]
-
-    assert exc.value.status_code == 503
-    assert exc.value.detail == "direct broadcast is temporarily disabled"
+from app.api.routes import sync_pending
 
 
 def test_sync_pending_skips_ticket_alerts_when_disabled() -> None:

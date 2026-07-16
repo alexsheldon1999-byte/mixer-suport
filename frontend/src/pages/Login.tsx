@@ -77,7 +77,7 @@ export default function Login() {
               id="u"
               className="field"
               autoComplete="username"
-              placeholder="support / broadcast"
+              placeholder="support"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
             />

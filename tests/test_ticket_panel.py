@@ -2,7 +2,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from app.api.tickets_ui import build_support_message_url, build_ticket_payload, render_ticket_panel_ui
+from app.api.ticket_payload import build_support_message_url, build_ticket_payload
 from app.services.ticket import TicketService
 from app.storage.sqlite import SQLiteDatabase
 from app.storage.tickets import TicketRepository
@@ -142,12 +142,6 @@ def test_ticket_panel_payload_contains_private_group_link() -> None:
 
     assert payload["support_url"] == "https://t.me/c/1234567890/456"
     assert build_support_message_url(-123, 456) is None
-    html = render_ticket_panel_ui("secret")
-    assert "Открытые тикеты" in html
-    assert "box-shadow" not in html
-    assert "closeQueue" in html
-    assert "processCloseQueue" in html
-    assert "while (closeQueue.length)" in html
 
 
 def test_ticket_panel_payload_uses_telegram_message_time() -> None:

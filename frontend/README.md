@@ -24,10 +24,9 @@ Vite проксирует `/admin/token` и `/admin/api/*` на `http://127.0.0.
 API_TARGET=http://127.0.0.1:9000 npm run dev
 ```
 
-## Логины (как в текущей панели)
+## Логины
 
 - `support` — страница тикетов
-- `broadcast` — страница рассылки
 
 ## Структура
 
@@ -35,12 +34,11 @@ API_TARGET=http://127.0.0.1:9000 npm run dev
 src/
   lib/        auth (HttpOnly cookie session), api-клиент, форматтеры
   components/  Layout, Badges, TicketModal, Logo, RequireRole
-  pages/       Login, Tickets, Broadcast
+  pages/       Login, Tickets
 ```
 
 ## Прод
 
 `npm run build` → статика в `dist/`. Dockerfile собирает этот frontend
 отдельным Node stage и копирует `dist/` в backend image. В production FastAPI
-отдает SPA на `/login`, `/tickets`, `/broadcast`; `/admin/*` остается для auth/API.
-```
+отдает SPA на `/login`, `/tickets`; `/admin/*` остается для auth/API.

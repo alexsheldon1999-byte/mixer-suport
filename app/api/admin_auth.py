@@ -82,7 +82,7 @@ def require_admin(
         payload = decode_jwt(token, settings.admin_jwt_secret)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
-    if payload.get("role") not in {"support", "broadcast"}:
+    if payload.get("role") != "support":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="insufficient role")
     return payload
 
@@ -93,11 +93,3 @@ def require_support(
     settings: Settings = Depends(get_settings),
 ) -> dict:
     return _require_role("support", authorization, admin_session, settings.admin_jwt_secret)
-
-
-def require_broadcast(
-    authorization: str | None = Header(default=None),
-    admin_session: str | None = Cookie(default=None),
-    settings: Settings = Depends(get_settings),
-) -> dict:
-    return _require_role("broadcast", authorization, admin_session, settings.admin_jwt_secret)

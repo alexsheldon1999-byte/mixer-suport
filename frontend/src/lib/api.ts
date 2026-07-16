@@ -59,7 +59,7 @@ export interface TicketEvent {
 export async function getSession() {
   const res = await fetch("/admin/me", { credentials: "same-origin" });
   if (!res.ok) return null;
-  return (await res.json()) as { role: "support" | "broadcast" };
+  return (await res.json()) as { role: "support" };
 }
 
 export async function login(username: string, password: string) {
@@ -71,7 +71,7 @@ export async function login(username: string, password: string) {
   });
   const data = await res.json();
   if (!res.ok) throw new ApiError(data.detail || "Ошибка входа");
-  return data as { role: "support" | "broadcast" };
+  return data as { role: "support" };
 }
 
 // --- Tickets ---
@@ -90,19 +90,3 @@ export function getTicketMessages(id: number) {
   );
 }
 
-// --- Broadcast ---
-
-export interface BroadcastPayload {
-  text: string;
-  usernames: string[];
-  direct_chat_id: number | null;
-  dry_run: boolean;
-  delay_seconds: number;
-}
-
-export function broadcast(payload: BroadcastPayload) {
-  return request<any>("/admin/api/broadcast/by-usernames", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-}

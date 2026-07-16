@@ -44,7 +44,6 @@ class Settings(BaseSettings):
     sync_batch_size: int = 50
     sync_on_ingest: bool = False
     startup_sync_enabled: bool = False
-    direct_broadcast_enabled: bool = False
     ticket_alerts_enabled: bool = False
 
     ticket_timezone_offset_hours: int = 3   # UTC+3 Moscow
@@ -56,7 +55,6 @@ class Settings(BaseSettings):
 
     admin_jwt_secret: str = "change-me-in-production"
     admin_support_password: str = "support"
-    admin_broadcast_password: str = "broadcast"
     admin_cookie_secure: bool = False
 
     @model_validator(mode="after")
@@ -66,7 +64,6 @@ class Settings(BaseSettings):
         weak_values = {
             "ADMIN_JWT_SECRET": self.admin_jwt_secret == "change-me-in-production" or len(self.admin_jwt_secret) < 32,
             "ADMIN_SUPPORT_PASSWORD": self.admin_support_password == "support" or len(self.admin_support_password) < 12,
-            "ADMIN_BROADCAST_PASSWORD": self.admin_broadcast_password == "broadcast" or len(self.admin_broadcast_password) < 12,
         }
         weak = [name for name, is_weak in weak_values.items() if is_weak]
         if weak:

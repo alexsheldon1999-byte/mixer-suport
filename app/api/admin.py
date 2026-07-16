@@ -7,9 +7,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from app.api.admin_auth import ADMIN_SESSION_COOKIE, create_jwt, require_admin, require_broadcast, require_support
+from app.api.admin_auth import ADMIN_SESSION_COOKIE, create_jwt, require_admin, require_support
 from app.api.dependencies import get_ticket_service
-from app.api.tickets_ui import build_support_message_url, build_ticket_payload
+from app.api.ticket_payload import build_support_message_url, build_ticket_payload
 from app.core.config import Settings, get_settings
 from app.services.ticket import TicketCloseBusyError, TicketService
 
@@ -41,11 +41,6 @@ def admin_tickets_page() -> str:
     return "/tickets"
 
 
-@router.get("/broadcast", response_class=RedirectResponse)
-def admin_broadcast_page() -> str:
-    return "/broadcast"
-
-
 # --- Auth ---
 
 @router.post("/token")
@@ -56,8 +51,6 @@ def admin_token(
 ) -> dict[str, str]:
     if payload.username == "support" and hmac.compare_digest(payload.password, settings.admin_support_password):
         role = "support"
-    elif payload.username == "broadcast" and hmac.compare_digest(payload.password, settings.admin_broadcast_password):
-        role = "broadcast"
     else:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid credentials")
     token = create_jwt(role, settings.admin_jwt_secret)
@@ -174,41 +167,6 @@ def api_ticket_messages(
     events.sort(key=lambda e: e["time"] or "")
 
     return {"ok": True, "ticket": ticket_payload, "events": events}
-
-
-# --- Broadcast API (broadcast role) ---
-
-@router.post("/api/broadcast/by-usernames")
-def api_broadcast_by_usernames(
-    payload: _BroadcastPayload,
-    settings: Settings = Depends(get_settings),
-    _auth: dict = Depends(require_broadcast),
-) -> dict[str, Any]:
-    from app.api.dependencies import get_ticket_repository
-    from app.services.broadcast import DirectBroadcastService
-    from app.services.broadcast_lookup import GoogleSheetsDirectRecipientLookup, recipients_from_found
-    from app.telegram.sender import TelegramSender
-
-    if not settings.direct_broadcast_enabled:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="broadcast disabled")
-
-    tickets = get_ticket_repository()
-    lookup = GoogleSheetsDirectRecipientLookup(settings).lookup(
-        payload.usernames, direct_chat_id=payload.direct_chat_id
-    )
-    recipients = recipients_from_found(lookup["found"])
-    result = DirectBroadcastService(TelegramSender(settings.telegram_bot_token), tickets=tickets).send(
-        payload.text, recipients, dry_run=payload.dry_run, delay_seconds=payload.delay_seconds
-    )
-    return {"ok": True, "lookup": lookup, **result}
-
-
-class _BroadcastPayload(BaseModel):
-    text: str
-    usernames: list[str]
-    direct_chat_id: int | None = None
-    dry_run: bool = True
-    delay_seconds: float = 1.0
 
 
 # --- helpers ---

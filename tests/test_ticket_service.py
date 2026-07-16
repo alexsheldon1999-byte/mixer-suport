@@ -234,48 +234,8 @@ def test_support_message_falls_back_without_reply_when_original_card_is_unavaila
     assert sender.calls[1]["message_thread_id"] == 456
 
 
-def test_matching_direct_broadcast_message_is_not_counted_as_ticket_answer() -> None:
-    class Tickets:
-        def __init__(self) -> None:
-            self.consumed = []
-
-        def consume_direct_broadcast_suppression(self, *args):  # noqa: ANN002, ANN202
-            self.consumed.append(args)
-            return True
-
-        def get_open_direct_by_dm_topic(self, *args):  # noqa: ANN002, ANN202
-            raise AssertionError("suppressed broadcast must not load ticket")
-
-    class Sender:
-        def send_message(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-            raise AssertionError("suppressed broadcast must not send support notification")
-
-    tickets = Tickets()
-    service = TicketService(
-        tickets=tickets,  # type: ignore[arg-type]
-        sender=Sender(),  # type: ignore[arg-type]
-        sheets=object(),  # type: ignore[arg-type]
-        support_group_chat_id=-1001,
-    )
-
-    service.handle_community_dm_reply(
-        {
-            "message_id": 2000,
-            "chat": {"id": -2002},
-            "direct_messages_topic": {"topic_id": 3000},
-            "sender_chat": {"id": -2002},
-            "text": "broadcast",
-        }
-    )
-
-    assert tickets.consumed == [(-2002, 3000, 2000)]
-
-
 def test_direct_reply_is_ignored_when_ticket_is_not_waiting_for_answer() -> None:
     class Tickets:
-        def consume_direct_broadcast_suppression(self, *args):  # noqa: ANN002, ANN202
-            return False
-
         def get_open_direct_by_dm_topic(self, *args):  # noqa: ANN002, ANN202
             return Ticket(
                 {

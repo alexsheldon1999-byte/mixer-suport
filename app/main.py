@@ -104,7 +104,7 @@ def _mount_frontend(app: FastAPI) -> None:
     def spa_index() -> FileResponse:
         return FileResponse(index_file)
 
-    for path in ("/login", "/tickets", "/broadcast"):
+    for path in ("/login", "/tickets"):
         app.add_api_route(path, spa_index, methods=["GET"], include_in_schema=False)
 
 

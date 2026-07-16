@@ -4,7 +4,7 @@ import { getRole, logout } from "../lib/auth";
 import { BrandLogo } from "./Logo";
 import { pageIn } from "./motion";
 
-const roleLabel: Record<string, string> = { support: "Поддержка", broadcast: "Рассылка" };
+const roleLabel: Record<string, string> = { support: "Поддержка" };
 
 function NavItem({ to, children }: { to: string; children: React.ReactNode }) {
   return (
@@ -30,7 +30,6 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           <div className="mx-0 h-5 w-px bg-line-soft sm:mx-1" />
           <nav className="flex items-center gap-1">
             {role === "support" && <NavItem to="/tickets">Тикеты</NavItem>}
-            {role === "broadcast" && <NavItem to="/broadcast">Рассылка</NavItem>}
           </nav>
           <div className="ml-auto flex items-center gap-1 sm:gap-3">
             {role && (
