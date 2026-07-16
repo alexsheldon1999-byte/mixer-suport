@@ -27,6 +27,7 @@ class PostgresDatabase:
             with self.connect() as conn:
                 conn.execute("SET LOCAL statement_timeout = '10000'")
                 conn.execute(f"alter table {self.schema}.tickets add column if not exists user_message_date_utc timestamptz")
+                conn.execute(f"alter table {self.schema}.ticket_messages add column if not exists text text")
         except Exception:
             pass
 

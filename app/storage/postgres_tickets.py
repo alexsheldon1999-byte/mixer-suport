@@ -247,14 +247,14 @@ class PostgresTicketRepository:
     def get_by_support_message(self, support_group_message_id: int) -> Ticket | None:
         return self._one("select * from tickets where support_group_message_id = %s", (support_group_message_id,))
 
-    def track_message(self, ticket_id: int, msg_type: str, message_id: int) -> None:
+    def track_message(self, ticket_id: int, msg_type: str, message_id: int, text: str | None = None) -> None:
         self._execute(
             """
-            insert into ticket_messages (ticket_id, msg_type, support_group_message_id, created_at_utc)
-            values (%s, %s, %s, now())
+            insert into ticket_messages (ticket_id, msg_type, support_group_message_id, created_at_utc, text)
+            values (%s, %s, %s, now(), %s)
             on conflict (support_group_message_id) do nothing
             """,
-            (ticket_id, msg_type, message_id),
+            (ticket_id, msg_type, message_id, text[:4000] if text else None),
         )
 
     def get_ticket_by_any_message(self, message_id: int) -> Ticket | None:

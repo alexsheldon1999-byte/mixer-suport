@@ -13,6 +13,10 @@ def _settings(**overrides):
         "telegram_bot_token": "1234567890:token",
         "telegram_webhook_secret_token": "x" * 32,
         "google_spreadsheet_id": "spreadsheet-id",
+        "admin_jwt_secret": "change-me-in-production",
+        "admin_support_password": "support",
+        "admin_broadcast_password": "broadcast",
+        "admin_cookie_secure": False,
     }
     values.update(overrides)
     return Settings(**values)

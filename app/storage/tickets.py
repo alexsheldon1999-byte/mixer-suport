@@ -184,15 +184,15 @@ class TicketRepository:
             ).fetchone()
             return Ticket(dict(row)) if row else None
 
-    def track_message(self, ticket_id: int, msg_type: str, message_id: int) -> None:
+    def track_message(self, ticket_id: int, msg_type: str, message_id: int, text: str | None = None) -> None:
         with self.db.connect() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO ticket_messages
-                    (ticket_id, msg_type, support_group_message_id, created_at_utc)
-                VALUES (?, ?, ?, ?)
+                    (ticket_id, msg_type, support_group_message_id, created_at_utc, text)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (ticket_id, msg_type, message_id, _utc_now()),
+                (ticket_id, msg_type, message_id, _utc_now(), text[:4000] if text else None),
             )
 
     def get_ticket_by_any_message(self, message_id: int) -> Ticket | None:

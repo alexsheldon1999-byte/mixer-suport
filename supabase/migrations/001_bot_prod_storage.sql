@@ -89,7 +89,8 @@ create table if not exists bot_prod.ticket_messages (
     ticket_id bigint not null references bot_prod.tickets (id) on delete cascade,
     msg_type text not null,
     support_group_message_id bigint not null unique,
-    created_at_utc timestamptz not null default now()
+    created_at_utc timestamptz not null default now(),
+    text text
 );
 
 create index if not exists idx_bot_prod_ticket_messages_ticket_type

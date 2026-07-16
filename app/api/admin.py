@@ -159,7 +159,7 @@ def api_ticket_messages(
         events.append({
             "time": _iso(msg.get("created_at_utc")),
             "type": msg.get("msg_type", "unknown"),
-            "text": None,
+            "text": msg.get("text"),
             "url": url,
         })
 

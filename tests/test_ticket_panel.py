@@ -99,6 +99,27 @@ def test_close_from_panel_closes_ticket_and_updates_markup() -> None:
     assert repo.get_by_id(ticket.id) is None
 
 
+def test_ticket_messages_keep_text_for_admin_modal() -> None:
+    db = runtime_db()
+    db.initialize()
+    repo = TicketRepository(db)
+    ticket = repo.create(
+        ticket_code="D1205-01",
+        source_type="direct",
+        user_id=1,
+        username="alice",
+        first_name=None,
+        user_chat_id=10,
+        user_message_id=20,
+        user_message_thread_id=30,
+        user_message_text="open issue",
+    )
+
+    repo.track_message(ticket.id, "continuation", 2000, "second message")
+
+    assert repo.get_ticket_messages(ticket.id)[0]["text"] == "second message"
+
+
 def test_ticket_panel_payload_contains_private_group_link() -> None:
     db = runtime_db()
     db.initialize()

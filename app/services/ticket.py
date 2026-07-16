@@ -103,7 +103,7 @@ class TicketService:
             preview_msg_id = preview_msg.get("result", {}).get("message_id")
             if preview_msg_id:
                 self.tickets.set_support_message(ticket.id, preview_msg_id)
-                self.tickets.track_message(ticket.id, "support", preview_msg_id)
+                self.tickets.track_message(ticket.id, "support", preview_msg_id, text)
                 ticket.support_group_message_id = preview_msg_id
             logger.info("comment preview created", extra={"_ticket_id": ticket.id})
         else:
@@ -124,7 +124,7 @@ class TicketService:
             support_msg_id = support_msg.get("result", {}).get("message_id")
             if support_msg_id:
                 self.tickets.set_support_message(ticket.id, support_msg_id)
-                self.tickets.track_message(ticket.id, "support", support_msg_id)
+                self.tickets.track_message(ticket.id, "support", support_msg_id, text)
                 ticket.support_group_message_id = support_msg_id
             self._sheets_append_initial(ticket)
             logger.info("ticket created", extra={"_ticket_code": ticket.ticket_code, "_ticket_id": ticket.id})
@@ -177,7 +177,7 @@ class TicketService:
         answer_msg = self._send_answer_delivered(ticket, preview_text)
         answer_msg_id = answer_msg.get("result", {}).get("message_id")
         if answer_msg_id:
-            self.tickets.track_message(ticket.id, "answer_delivered", answer_msg_id)
+            self.tickets.track_message(ticket.id, "answer_delivered", answer_msg_id, preview_text)
 
         if content_type not in (ContentType.TEXT, ContentType.OTHER) and chat_id:
             try:
@@ -326,14 +326,14 @@ class TicketService:
         else:
             user_reply_msg_id = self._copy_media_to_user(ticket, message)
         if user_reply_msg_id and ticket.source_type == SourceType.COMMENT:
-            self.tickets.track_message(ticket.id, "user_reply", user_reply_msg_id)
+            self.tickets.track_message(ticket.id, "user_reply", user_reply_msg_id, answer_text)
 
         # Post "answer delivered" + close button in support group
         preview_text = answer_text or CONTENT_LABELS.get(content_type, "")
         answer_msg = self._send_answer_delivered(ticket, preview_text)
         answer_msg_id = answer_msg.get("result", {}).get("message_id")
         if answer_msg_id:
-            self.tickets.track_message(ticket.id, "answer_delivered", answer_msg_id)
+            self.tickets.track_message(ticket.id, "answer_delivered", answer_msg_id, preview_text)
 
         self.tickets.mark_answered(ticket.id, answer_msg_id or 0)
         ticket = self.tickets.get_by_id(ticket.id)  # type: ignore[assignment]
@@ -706,7 +706,7 @@ class TicketService:
         )
         msg_id = result.get("result", {}).get("message_id")
         if msg_id:
-            self.tickets.track_message(ticket.id, "continuation", msg_id)
+            self.tickets.track_message(ticket.id, "continuation", msg_id, text or media_label)
         if content_type not in (ContentType.TEXT, ContentType.OTHER):
             self._copy_media_to_support(message, msg_id)
 
@@ -956,7 +956,12 @@ class TicketService:
                         text=msg,
                         reply_markup={"inline_keyboard": []},
                     )
-                    self.tickets.track_message(ticket.id, "continuation", preview.support_group_message_id)
+                    self.tickets.track_message(
+                        ticket.id,
+                        "continuation",
+                        preview.support_group_message_id,
+                        preview.user_message_text,
+                    )
                 except Exception as exc:
                     logger.warning("could not adopt preview", extra={"_preview_id": preview.id, "_error": str(exc)})
             # Both earlier and later previews are closed (absorbed into this ticket)

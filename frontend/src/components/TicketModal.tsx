@@ -74,13 +74,13 @@ function EventBubble({ ev, userName }: { ev: TicketEvent; userName: string }) {
     case "continuation":
       return (
         <Bubble side="user" sender={userName} time={time}>
-          {ev.url ? <TgLink url={ev.url} label="Открыть сообщение в Telegram" /> : <span className="opacity-50">сообщение без текста</span>}
+          {ev.text ? <span className="whitespace-pre-wrap break-words">{ev.text}</span> : ev.url ? <TgLink url={ev.url} label="Открыть сообщение в Telegram" /> : <span className="opacity-50">сообщение без текста</span>}
         </Bubble>
       );
     case "answer_delivered":
       return (
         <Bubble side="support" sender="Поддержка" time={time}>
-          {ev.url ? <TgLink url={ev.url} label="Открыть ответ в Telegram" /> : <span className="opacity-50">ответ без текста</span>}
+          {ev.text ? <span className="whitespace-pre-wrap break-words">{ev.text}</span> : ev.url ? <TgLink url={ev.url} label="Открыть ответ в Telegram" /> : <span className="opacity-50">ответ без текста</span>}
         </Bubble>
       );
     case "support":
