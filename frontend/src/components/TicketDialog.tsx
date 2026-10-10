@@ -423,6 +423,11 @@ export function TicketDialog({
       invalidate();
       onOpenChange(false);
     },
+    // Чужое или убранное обращение сервер закрыть не даст — это надо видеть.
+    onError: (e) => {
+      toast.error(e instanceof ApiError ? e.message : "Не удалось закрыть");
+      invalidate();
+    },
   });
 
   const ticket = data?.ticket;

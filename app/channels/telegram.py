@@ -106,7 +106,8 @@ class TelegramClient:
         return self._call("deleteWebhook", {"drop_pending_updates": False}, timeout=10)
 
     def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]:
-        payload: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message"]}
+        # callback_query — нажатия кнопок оценки под сообщением бота.
+        payload: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             payload["offset"] = offset
         result = self._call("getUpdates", payload, timeout=timeout + 10)
@@ -116,8 +117,11 @@ class TelegramClient:
         self, chat_id: int, text: str,
         message_thread_id: int | None = None, reply_to_message_id: int | None = None,
         direct_messages_topic_id: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> OutboundResult:
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
         if direct_messages_topic_id is not None:
@@ -131,6 +135,23 @@ class TelegramClient:
         result = self._call("sendMessage", payload, timeout=30)
         msg_id = (result.get("result") or {}).get("message_id")
         return OutboundResult(external_message_id=str(msg_id) if msg_id else None)
+
+    def edit_message_text(
+        self, chat_id: int, message_id: int, text: str, reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        """Заменить текст сообщения бота; без reply_markup кнопки исчезают."""
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        self._call("editMessageText", payload, timeout=15)
+
+    def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> None:
+        """Снять «часики» с нажатой кнопки. Telegram ждёт этого ответа, иначе
+        у человека бесконечная загрузка."""
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:200]
+        self._call("answerCallbackQuery", payload, timeout=10)
 
     def set_message_reaction(self, chat_id: int, message_id: int, emoji: str | None) -> None:
         """Put (or clear, with emoji=None) the bot's reaction on a message.
@@ -321,6 +342,41 @@ class TelegramAdapter:
             **self._thread(conversation_ref),
         )
 
+    # ------------------------------------------------------------ оценки
+    def send_survey(self, conversation_ref: dict[str, Any], text: str, token: str) -> OutboundResult:
+        from app.services.csat import vote_id
+
+        keyboard = {"inline_keyboard": [[
+            {"text": f"{score} ⭐", "callback_data": vote_id(token, score)} for score in range(1, 6)
+        ]]}
+        return self.client.send_message(
+            int(conversation_ref["chat_id"]), text, reply_markup=keyboard, **self._thread(conversation_ref)
+        )
+
+    def edit_survey(self, conversation_ref: dict[str, Any], message_id: str, text: str,
+                    skip_token: str | None) -> None:
+        from app.services.csat import SKIP_LABEL, skip_id
+
+        markup = (
+            {"inline_keyboard": [[{"text": SKIP_LABEL, "callback_data": skip_id(skip_token)}]]}
+            if skip_token else {"inline_keyboard": []}
+        )
+        self.client.edit_message_text(int(conversation_ref["chat_id"]), int(message_id), text, markup)
+
+    def send_comment_prompt(self, conversation_ref: dict[str, Any], text: str,
+                            force_reply: bool) -> OutboundResult:
+        """Приглашение оставить комментарий. ForceReply сам открывает ответ на
+        это сообщение — там, где Telegram его поддерживает (личка и группа
+        обсуждений). В директе канала его нет: там человек отвечает сам."""
+        markup = {"force_reply": True, "selective": True,
+                  "input_field_placeholder": "Что не понравилось?"} if force_reply else None
+        return self.client.send_message(
+            int(conversation_ref["chat_id"]), text, reply_markup=markup, **self._thread(conversation_ref)
+        )
+
+    def answer_callback(self, callback_query_id: str, text: str | None = None) -> None:
+        self.client.answer_callback_query(callback_query_id, text)
+
 
 class TelegramPoller:
     """Long-polling loop. Exactly one instance per bot token.
@@ -337,12 +393,19 @@ class TelegramPoller:
         poll_timeout: int = 50,
         media_store: MediaStore | None = None,
         tournament: str = "super_mixer",
+        on_callback: Callable[[str, dict[str, Any]], bool] | None = None,
+        intercept: Callable[[str, dict[str, Any]], bool] | None = None,
     ) -> None:
         self.client = client
         self.on_message = on_message
         self.poll_timeout = poll_timeout
         self.media_store = media_store
         self.tournament = tournament
+        # Нажатия кнопок (оценки) и перехват сообщений до заведения тикета
+        # (ответ на приглашение оставить комментарий). Оба получают турнир
+        # бота: опрос одного бота не обрабатывается другим.
+        self.on_callback = on_callback
+        self.intercept = intercept
         self._offset: int | None = None
 
     async def run(self) -> None:
@@ -372,6 +435,16 @@ class TelegramPoller:
 
     def _handle(self, update: dict[str, Any]) -> None:
         try:
+            callback = update.get("callback_query")
+            if isinstance(callback, dict):
+                handled = self.on_callback(self.tournament, callback) if self.on_callback else False
+                if not handled and callback.get("id"):
+                    # Чужая кнопка — всё равно снимаем «часики».
+                    self.client.answer_callback_query(str(callback["id"]))
+                return
+            raw = update.get("message")
+            if self.intercept is not None and isinstance(raw, dict) and self.intercept(self.tournament, raw):
+                return
             message = parse_update(update, self.tournament)
             if message is not None:
                 if self.media_store is not None and message.attachments:

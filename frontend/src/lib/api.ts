@@ -618,7 +618,127 @@ export interface CmRosterRow extends CmAccount {
   open_count: number;
   closed_today: number;
   avg_reaction_today_seconds: number | null;
+  /** Только у поддержки: рейтинг за всю историю и по всем турнирам. */
+  rating?: { average_rating: number | null; rating_count: number };
 }
+
+// --- Оценки поддержки (CSAT) ---
+/** Агрегат по исходным оценкам. `average_rating` — null, пока оценок нет. */
+export interface CsatRating {
+  average_rating: number | null;
+  rating_count: number;
+  rating_sum: number;
+  distribution: Record<"1" | "2" | "3" | "4" | "5", number>;
+  /** Доля оценок 4–5 — аналитика, не основной рейтинг. */
+  positive_percent: number | null;
+}
+
+export interface CsatReview {
+  id: number;
+  survey_id: number;
+  score: number;
+  comment: string | null;
+  comment_at_utc: string | null;
+  received_at_utc: string;
+  is_valid: boolean;
+  excluded_reason: string | null;
+  excluded_at_utc: string | null;
+  excluded_by_name: string | null;
+  ticket_id: number;
+  ticket_code: string | null;
+  /** false — обращение уже удалено политикой хранения. */
+  ticket_exists: boolean;
+  platform: string;
+  tournament: string;
+  closed_at_utc: string;
+}
+
+export interface CsatReviewPage {
+  reviews: CsatReview[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface CsatReviewQuery {
+  page: number;
+  score?: number | null;
+  /** Отдельный параметр: общий `tournament` панели на рейтинг не влияет. */
+  reviewTournament?: string | null;
+  order: "desc" | "asc";
+}
+
+export interface CsatEvent {
+  id: number;
+  event: string;
+  actor_user_id: number | null;
+  actor_name: string | null;
+  details: Record<string, unknown> | null;
+  at_utc: string;
+}
+
+export interface CsatSettings {
+  enabled: boolean;
+  discord_vote_minutes: number;
+  telegram_vote_minutes: number;
+  comment_minutes: number;
+  comments_enabled: boolean;
+  comment_max_length: number;
+  defaults: Omit<CsatSettings, "defaults" | "limits" | "queue">;
+  limits: Record<"discord_vote_minutes" | "telegram_vote_minutes" | "comment_minutes" | "comment_max_length", [number, number]>;
+  queue: { queued: number; awaiting: number; failed: number; unknown: number; archive_failed: number };
+}
+
+export type CsatSettingsPatch = Partial<Omit<CsatSettings, "defaults" | "limits" | "queue">>;
+
+export interface CsatProblem {
+  id: number;
+  ticket_id: number;
+  ticket_code: string | null;
+  platform: string;
+  tournament: string;
+  created_at_utc: string;
+  delivery_state: string;
+  delivery_attempts: number;
+  thread_state: string;
+  last_error: string | null;
+}
+
+export const getMyRating = () => request<CsatRating>("/api/csat/me");
+
+export const getCmRating = (cmId: number) => request<CsatRating>(`/api/csat/cms/${cmId}`);
+
+export const getCmReviews = (cmId: number, q: CsatReviewQuery) => {
+  const params = new URLSearchParams({ page: String(q.page), page_size: "20", order: q.order });
+  if (q.score) params.set("score", String(q.score));
+  if (q.reviewTournament) params.set("review_tournament", q.reviewTournament);
+  return request<CsatReviewPage>(`/api/csat/cms/${cmId}/reviews?${params}`);
+};
+
+export const excludeReview = (id: number, reason: string) =>
+  request<{ rating: CsatRating }>(`/api/csat/responses/${id}/exclude`, {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+  });
+
+export const restoreReview = (id: number, reason: string) =>
+  request<{ rating: CsatRating }>(`/api/csat/responses/${id}/restore`, {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+  });
+
+export const getReviewEvents = (id: number) =>
+  request<{ events: CsatEvent[] }>(`/api/csat/responses/${id}/events`);
+
+export const getCsatSettings = () => request<CsatSettings>("/api/csat/settings");
+
+export const updateCsatSettings = (patch: CsatSettingsPatch) =>
+  request<CsatSettings>("/api/csat/settings", { method: "PATCH", body: JSON.stringify(patch) });
+
+export const getCsatProblems = () => request<{ surveys: CsatProblem[] }>("/api/csat/problems");
+
+export const retryCsatSurvey = (id: number) =>
+  request<unknown>(`/api/csat/surveys/${id}/retry`, { method: "POST" });
 
 export type StatsRange = "day" | "week" | "month";
 

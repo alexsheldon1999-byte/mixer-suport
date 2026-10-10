@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api import broadcasts as broadcasts_api
 from app.api import invites as invites_api
 from app.api import (
-    ai, auth, cms, comments, engagement, kyc as kyc_api, media, payroll,
+    ai, auth, cms, comments, csat as csat_api, engagement, kyc as kyc_api, media, payroll,
     push as push_api, registrations, scripts, shift, stats, tickets,
 )
 from app.channels.discord import DiscordAdapter, DiscordClient
@@ -27,6 +27,8 @@ from app.services.kyc_archive import SumsubArchive
 from app.services.push import PushSender
 from app.services.retention import RetentionService
 from app.services.broadcast import BroadcastSender
+from app.services.csat import CsatService
+from app.storage.csat import CsatRepository
 from app.services.richtext import sanitize_telegram_html
 from app.services.shifts import ShiftHandover
 from app.services.engagement import EngagementWatcher
@@ -146,6 +148,13 @@ async def lifespan(app: FastAPI):
     # Воркер знает про сервис (шлёт ответы), сервис про воркер (ставит задания).
     service.classifier = build_worker(db, tickets_repo, settings, service=service)
 
+    # Оценки поддержки. Выключены по умолчанию (настройка csat_enabled): пока
+    # супервайзер их не включит, закрытие работает ровно как раньше.
+    settings_repo = SettingsRepository(db)
+    csat = CsatService(CsatRepository(db), settings_repo, service._resolve_adapter)
+    service.csat = csat
+    app.state.csat = csat
+
     app.state.db = db
     app.state.users = users
     app.state.invites = invite_repo
@@ -166,7 +175,7 @@ async def lifespan(app: FastAPI):
     app.state.knowledge = KnowledgeRepository(db)
     app.state.knowledge_embedding_provider = build_embedding_provider(settings)
     app.state.rag_eval = RagEvalRepository(db)
-    app.state.settings = SettingsRepository(db)
+    app.state.settings = settings_repo
     app.state.cm_shifts = cm_shifts
     app.state.ticket_sla = TicketSlaRepository(db)
     app.state.engagement = EngagementRepository(db)
@@ -218,10 +227,13 @@ async def lifespan(app: FastAPI):
                 poll_timeout=settings.telegram_poll_timeout_seconds,
                 media_store=media_store,
                 tournament=tournament,
+                on_callback=csat.handle_telegram_callback,
+                intercept=csat.handle_telegram_message,
             )
             tasks.append(asyncio.create_task(poller.run()))
             logger.info("telegram poller scheduled", extra={"_tournament": tournament})
         tasks.append(asyncio.create_task(_retention_loop(retention, settings.retention_interval_seconds)))
+        tasks.append(asyncio.create_task(_csat_loop(csat)))
         if app.state.kyc is not None:
             tasks.append(asyncio.create_task(_didit_sync_loop(app.state.kyc)))
         handover = ShiftHandover(
@@ -302,6 +314,23 @@ async def _engagement_loop(watcher: EngagementWatcher) -> None:
         await asyncio.sleep(60)
 
 
+async def _csat_loop(csat: CsatService, interval_seconds: int = 5) -> None:
+    """Опросы оценки: отправка, сроки, архив тредов Discord.
+
+    Всё расписание лежит в базе, поэтому после перезапуска цикл просто
+    продолжает с того места. Пять секунд — задержка, с которой игрок получит
+    опрос после закрытия; запросы на каждом проходе индексные и дешёвые.
+    """
+    while True:
+        try:
+            await asyncio.to_thread(csat.run_once)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("csat loop failed", extra={"_error": str(exc)}, exc_info=True)
+        await asyncio.sleep(interval_seconds)
+
+
 async def _retention_loop(retention: RetentionService, interval_seconds: int) -> None:
     from datetime import datetime, timezone
 
@@ -349,6 +378,7 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(cms.router)
     app.include_router(comments.router)
+    app.include_router(csat_api.router)
     app.include_router(tickets.router)
     app.include_router(stats.router)
     app.include_router(shift.router)

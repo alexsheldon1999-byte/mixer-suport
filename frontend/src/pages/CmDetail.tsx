@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2, Clock, MessageSquareReply } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 
+import { CmRatingSection } from "@/components/CsatRating";
 import { ReactionChart } from "@/components/ReactionChart";
 import { ShiftHistory } from "@/components/ShiftHistory";
 import { TicketDialog } from "@/components/TicketDialog";
@@ -92,6 +93,8 @@ export default function CmDetail() {
         />
         <Metric icon={MessageSquareReply} label="Первых ответов" value={stats.data?.count ?? "—"} />
       </div>
+
+      <CmRatingSection cmId={cmId} />
 
       <ShiftHistory cmId={Number(id)} />
 

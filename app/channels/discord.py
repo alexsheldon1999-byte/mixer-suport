@@ -4,6 +4,7 @@ import http.client
 import json
 import logging
 import secrets
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -136,6 +137,51 @@ class DiscordClient:
         with self._open(req, timeout=10):
             pass
 
+    def create_message_with_components(self, channel_id: int, content: str,
+                                       components: list) -> OutboundResult:
+        req = urllib.request.Request(
+            f"{_API}/channels/{channel_id}/messages",
+            data=json.dumps({"content": content, "components": components}).encode(),
+            headers=self._headers,
+            method="POST",
+        )
+        with self._open(req, timeout=15) as resp:
+            body = json.loads(resp.read())
+        return OutboundResult(external_message_id=str(body.get("id")) if body.get("id") else None)
+
+    def _patch_channel(self, thread_id: int, payload: dict) -> None:
+        req = urllib.request.Request(
+            f"{_API}/channels/{thread_id}",
+            data=json.dumps(payload).encode(),
+            headers=self._headers,
+            method="PATCH",
+        )
+        with self._open(req, timeout=10):
+            pass
+
+    def archive_thread(self, thread_id: int) -> None:
+        """Архивировать и заблокировать тред. Идемпотентно.
+
+        * Тред удалён или бота в нём нет (404 / Unknown Channel) — ThreadGone:
+          архивировать нечего, повторять бессмысленно.
+        * Тред уже архивирован встроенным автоархивом (код 50083) — менять
+          блокировку у архивного треда Discord не даёт, поэтому сначала
+          возвращаем его из архива с блокировкой и архивируем снова.
+        """
+        from app.services.csat import ThreadGone
+
+        try:
+            self._patch_channel(thread_id, {"archived": True, "locked": True})
+            return
+        except urllib.error.HTTPError as exc:
+            code = _discord_error_code(exc)
+            if exc.code == 404 or code == 10003:
+                raise ThreadGone(str(exc)) from exc
+            if code != 50083:
+                raise
+        self._patch_channel(thread_id, {"archived": False, "locked": True})
+        self._patch_channel(thread_id, {"archived": True, "locked": True})
+
     def delete_message(self, channel_id: int, message_id: int) -> None:
         """Удалить сообщение бота в ветке. В отличие от Telegram, срока нет."""
         req = urllib.request.Request(
@@ -165,6 +211,14 @@ class DiscordClient:
         with self._open(req, timeout=60) as resp:
             result = json.loads(resp.read())
         return OutboundResult(external_message_id=str(result.get("id")) if result.get("id") else None)
+
+
+def _discord_error_code(exc: urllib.error.HTTPError) -> int | None:
+    """Код ошибки Discord из тела ответа (JSON {"code": ...})."""
+    try:
+        return int(json.loads(exc.read() or b"{}").get("code"))
+    except (ValueError, TypeError, AttributeError, OSError):
+        return None
 
 
 def parse_message(raw: dict[str, Any], tournament: str = DEFAULT_TOURNAMENT) -> InboundMessage | None:
@@ -235,3 +289,23 @@ class DiscordAdapter:
 
     def close_conversation(self, conversation_ref: dict[str, Any]) -> None:
         self.client.close_thread(int(conversation_ref["channel_id"]), "🔒 Обращение закрыто оператором.")
+
+    # ------------------------------------------------------------ оценки
+    def send_survey(self, conversation_ref: dict[str, Any], text: str, token: str) -> OutboundResult:
+        """Карточка оценки в тот же тред — не в личку. Кнопки обслуживает шлюз
+        по префиксу custom_id, поэтому они живут и после его перезапуска."""
+        from app.services.csat import vote_id
+
+        components = [{
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 2, "label": f"{score} ★", "custom_id": vote_id(token, score)}
+                for score in range(1, 6)
+            ],
+        }]
+        return self.client.create_message_with_components(
+            int(conversation_ref["channel_id"]), text, components
+        )
+
+    def archive_thread(self, conversation_ref: dict[str, Any]) -> None:
+        self.client.archive_thread(int(conversation_ref["channel_id"]))

@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { toast } from "sonner";
 
 import { CmSettingsDialog } from "@/components/CmSettingsDialog";
+import { CsatSettingsCard, RatingInline } from "@/components/CsatRating";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -207,6 +208,8 @@ export default function Cms() {
 
       <ShiftSlotsCard />
 
+      <CsatSettingsCard />
+
       {isLoading ? (
         <div className="space-y-2">
           {Array.from({ length: 3 }).map((_, i) => (
@@ -235,6 +238,9 @@ export default function Cms() {
                       {cm.role === "judge" && <Badge variant="secondary">Судья</Badge>}
                     </div>
                     <p className="text-sm text-muted-foreground">@{cm.username}</p>
+                    {/* Рейтинг под логином, а не в колонке метрик: колонки на
+                        телефоне скрыты, а оценку видно должно быть везде. */}
+                    {cm.role === "cm" && <RatingInline rating={cm.rating} />}
                   </div>
                 </Link>
 

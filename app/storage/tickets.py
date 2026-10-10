@@ -19,6 +19,14 @@ UNAUTHORIZED = "unauthorized"
 # помеченное так обращение выпадает из подсчётов само, без правки каждого места.
 DISCARDED = "discarded"
 
+
+class CloseRefused(Exception):
+    """Закрытие отклонено: 'not_found' | 'not_closable' | 'not_owner'."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
 # С какого момента идёт секундомер реакции менеджера. Один текст на все запросы:
 # время реакции считают и дашборд, и журнал SLA, и разойтись они не имеют права.
 #
@@ -901,18 +909,49 @@ class TicketRepository:
             )
             return cursor.rowcount > 0
 
-    def close(self, ticket_id: int, cm_id: int, category: str | None = None) -> None:
+    def close(
+        self, ticket_id: int, cm_id: int, category: str | None = None, on_closed=None,
+    ) -> bool:
+        """Закрыть обращение. True — закрыто сейчас; False — уже было закрыто.
+
+        Проверки и запись идут одной транзакцией (BEGIN IMMEDIATE), поэтому два
+        одновременных закрытия не перезапишут друг другу время и автора:
+
+        * обращения нет — CloseRefused('not_found');
+        * убрано как флуд — CloseRefused('not_closable');
+        * закреплено за другим — CloseRefused('not_owner');
+        * уже закрыто — повтор безопасен: ничего не меняется, False.
+
+        `on_closed(conn, row_before + closer_cm_id, closed_at)` выполняется внутри той же
+        транзакции — так запись опроса оценки и закрытие либо случаются
+        вместе, либо не случаются вовсе. Сетевых вызовов в нём быть не должно.
+        """
         now = utc_now_iso()
         with self.db.connect() as conn:
-            conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+            if row is None:
+                raise CloseRefused("not_found")
+            if row["status"] == "closed":
+                return False
+            if row["status"] not in (*OPEN_STATUSES, UNAUTHORIZED):
+                raise CloseRefused("not_closable")
+            if row["assigned_cm_id"] is not None and row["assigned_cm_id"] != cm_id:
+                raise CloseRefused("not_owner")
+            cur = conn.execute(
                 """
                 UPDATE tickets
                 SET status = 'closed', closed_at_utc = ?, closed_by_cm_id = ?,
                     category = ?, last_activity_at_utc = ?
-                WHERE id = ?
+                WHERE id = ? AND status = ?
                 """,
-                (now, cm_id, category, now, ticket_id),
+                (now, cm_id, category, now, ticket_id, row["status"]),
             )
+            if not cur.rowcount:  # pragma: no cover - защищено BEGIN IMMEDIATE
+                return False
+            if on_closed is not None:
+                on_closed(conn, {**dict(row), "closer_cm_id": cm_id}, now)
+            return True
 
     def user_history(
         self, platform: str, external_user_id: str, exclude_id: int,

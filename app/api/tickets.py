@@ -12,9 +12,21 @@ from app.core.config import Settings, get_settings
 from app.models import Ticket, TicketMessage, User
 from app.services.categories import TICKET_CATEGORIES, is_valid_category
 from app.services.tournaments import TOURNAMENTS, registration_enabled
-from app.services.tickets import ChannelNotConfiguredError, MessageDeleteError, TicketService
+from app.services.tickets import (
+    ChannelNotConfiguredError, CloseRefused, MessageDeleteError, TicketClosedError, TicketService,
+)
 
 router = APIRouter(prefix="/api/tickets")
+
+_CLOSE_REFUSED = {
+    "not_found": (status.HTTP_404_NOT_FOUND, "ticket not found"),
+    "not_closable": (status.HTTP_409_CONFLICT, "Обращение убрано как флуд — закрыть его нельзя."),
+    "not_owner": (status.HTTP_403_FORBIDDEN, "Обращение закреплено за другим менеджером."),
+}
+
+
+def _closed_conflict(exc: TicketClosedError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Обращение закрыто — ответить в него нельзя.")
 
 _MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API upload limit
 _HISTORY_PAGE = 50
@@ -389,6 +401,8 @@ def reply_ticket(
         ticket = service.reply(ticket_id, cm.id, payload.text)
     except ChannelNotConfiguredError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except TicketClosedError as exc:
+        raise _closed_conflict(exc) from exc
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ticket not found")
     return {"ticket": ticket_dict(ticket)}
@@ -415,6 +429,8 @@ async def reply_media(
         )
     except ChannelNotConfiguredError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except TicketClosedError as exc:
+        raise _closed_conflict(exc) from exc
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ticket not found")
     return {"ticket": ticket_dict(ticket, _approved_keys(service))}
@@ -446,6 +462,8 @@ def reply_script(
         ticket = service.reply_script(ticket_id, cm.id, script["content"], image)
     except ChannelNotConfiguredError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except TicketClosedError as exc:
+        raise _closed_conflict(exc) from exc
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ticket not found")
     return {"ticket": ticket_dict(ticket)}
@@ -482,7 +500,11 @@ def close_ticket(
     category = payload.category if payload else None
     if not is_valid_category(category):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="неизвестная категория")
-    ticket = service.close(ticket_id, cm.id, category)
+    try:
+        ticket = service.close(ticket_id, cm.id, category)
+    except CloseRefused as exc:
+        code, detail = _CLOSE_REFUSED[exc.reason]
+        raise HTTPException(status_code=code, detail=detail) from exc
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ticket not found")
     return {"ticket": ticket_dict(ticket)}
@@ -553,6 +575,8 @@ def decide_suggestion(
                 ticket = service.reply(ticket_id, cm.id, draft["reply"])
         except ChannelNotConfiguredError as exc:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+        except TicketClosedError as exc:
+            raise _closed_conflict(exc) from exc
         if ticket is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ticket not found")
 

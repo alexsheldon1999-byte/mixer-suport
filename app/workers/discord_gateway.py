@@ -25,7 +25,10 @@ from app.channels.discord import DiscordAdapter, DiscordClient, parse_message, s
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.services.ai.factory import build_worker
+from app.services.csat import COMMENT_LABEL, SKIP_LABEL, CsatService, comment_id, modal_id, skip_id
 from app.services.sheets import build_sheets_service
+from app.storage.csat import CsatRepository
+from app.storage.settings import SettingsRepository
 from app.services.tickets import TicketService
 from app.storage.db import Database
 from app.services.push import PushSender
@@ -127,6 +130,9 @@ def _build_service() -> tuple[TicketService, object, MediaStore]:
         night_start_hour=settings.ticket_night_start_hour,
     )
     service.classifier = build_worker(db, tickets_repo, settings, service=service)
+    # Оценки: нажатия кнопок приходят только сюда, в шлюз своего сервера.
+    # Пишет он в ту же базу, а архивирует тред тем же ботом.
+    service.csat = CsatService(CsatRepository(db), SettingsRepository(db), service._resolve_adapter)
     return service, settings, media_store
 
 
@@ -195,6 +201,81 @@ def _raw_from_message(message) -> dict:  # noqa: ANN001 - discord.Message
         "is_bot": message.author.bot,
         "attachments": attachments,
     }
+
+
+def _modal_text(data) -> str:
+    """Текст из окна комментария. Ищем поле по custom_id на любой глубине:
+    обёртка компонентов окна менялась между версиями API (строка / подпись)."""
+    if isinstance(data, dict):
+        if data.get("custom_id") == "comment" and "value" in data:
+            return str(data.get("value") or "")
+        values = data.values()
+    elif isinstance(data, list):
+        values = data
+    else:
+        return ""
+    for value in values:
+        found = _modal_text(value)
+        if found:
+            return found
+    return ""
+
+
+async def handle_csat_interaction(csat, interaction, tournament: str) -> bool:
+    """Нажатие под опросом или отправка окна комментария. True — событие наше.
+
+    Обработчик стоит на событии `interaction`, а не на временной View в памяти:
+    кнопки опроса, отправленного вчера, обязаны работать и после перезапуска.
+    Свой ли это опрос, решает CsatService по токену и автору события — данным
+    из custom_id о человеке не доверяем.
+    """
+    import discord
+
+    data = getattr(interaction, "data", None) or {}
+    custom_id = data.get("custom_id")
+    if csat is None or not isinstance(custom_id, str) or not custom_id.startswith("csat"):
+        return False
+    text = _modal_text(data.get("components")) if custom_id.startswith("csatm:") else None
+    reply = await asyncio.to_thread(
+        csat.discord_action, tournament, custom_id, str(interaction.user.id),
+        str(interaction.channel_id), str(interaction.id), text,
+    )
+    if reply is None:
+        return False
+
+    if reply.kind == "modal":
+        modal = discord.ui.Modal(title="Комментарий к оценке", custom_id=modal_id(reply.token))
+        modal.add_item(discord.ui.TextInput(
+            label="Что не понравилось в обслуживании?", custom_id="comment",
+            style=discord.TextStyle.paragraph, required=True, max_length=reply.max_length,
+        ))
+        await interaction.response.send_modal(modal)
+        return True
+
+    if reply.kind == "notice":
+        await interaction.response.send_message(reply.text, ephemeral=True)
+        return True
+
+    view = None
+    if reply.kind == "ask_comment":
+        view = discord.ui.View(timeout=None)
+        view.add_item(discord.ui.Button(label=COMMENT_LABEL, style=discord.ButtonStyle.primary,
+                                        custom_id=comment_id(reply.token)))
+        view.add_item(discord.ui.Button(label=SKIP_LABEL, style=discord.ButtonStyle.secondary,
+                                        custom_id=skip_id(reply.token)))
+    try:
+        await interaction.response.edit_message(content=reply.text, view=view)
+    except Exception as exc:  # окно комментария без исходного сообщения
+        logger.info("csat edit fallback", extra={"_error": str(exc)})
+        if not interaction.response.is_done():
+            await interaction.response.send_message(reply.text, ephemeral=True)
+
+    if reply.kind == "final" and reply.survey_id is not None:
+        # Ответ человеку уже ушёл (окно взаимодействия — 3 секунды), теперь
+        # можно закрыть тред. Не выйдет — задание лежит в базе, и фоновый
+        # цикл web-процесса повторит его.
+        await asyncio.to_thread(csat.archive_now, reply.survey_id)
+    return True
 
 
 def _build_bot(service: TicketService, ticket_channel_id: int, media_store: MediaStore | None = None,
@@ -293,6 +374,8 @@ def _build_bot(service: TicketService, ticket_channel_id: int, media_store: Medi
             await thread.send(embed=welcome)
             await interaction.followup.send(f"Тикет создан: {thread.mention}", ephemeral=True)
 
+    csat = getattr(service, "csat", None)
+
     class TicketBot(discord.Client):
         async def setup_hook(self) -> None:
             self.add_view(CreateTicketView())
@@ -300,11 +383,23 @@ def _build_bot(service: TicketService, ticket_channel_id: int, media_store: Medi
         async def on_ready(self) -> None:
             logger.info("discord gateway ready", extra={"_user": str(self.user)})
 
+        async def on_interaction(self, interaction: "discord.Interaction") -> None:
+            try:
+                await handle_csat_interaction(csat, interaction, tournament)
+            except Exception as exc:
+                logger.warning("csat interaction failed", extra={"_error": str(exc)}, exc_info=True)
+
         async def on_message(self, message: "discord.Message") -> None:
             if message.author.bot:
                 return
             parent_id = getattr(message.channel, "parent_id", None)
             if parent_id != ticket_channel_id:
+                return
+            # Обращение в этом треде уже закрыто, идёт опрос оценки. Сообщение
+            # игрока здесь не новый тикет, не повод будить ИИ и не комментарий
+            # к оценке — комментарий принимается только через окно опроса.
+            if csat is not None and await asyncio.to_thread(csat.blocks_thread, tournament, message.channel.id):
+                logger.info("message in closed thread ignored", extra={"_thread": message.channel.id})
                 return
             inbound = parse_message(_raw_from_message(message), tournament)
             if inbound is None:

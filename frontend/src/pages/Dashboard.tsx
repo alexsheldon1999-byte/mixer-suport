@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Clock, Inbox, UserCheck } from "lucide-react";
 
 import { CountBadge } from "@/components/CountBadge";
+import { MyRatingCard } from "@/components/CsatRating";
 import { RegistrationRequests } from "@/components/RegistrationRequests";
 import { StatCard } from "@/components/StatCard";
 import { TicketDialog } from "@/components/TicketDialog";
@@ -93,6 +94,8 @@ export default function Dashboard() {
             value={stats.data?.shift_open ? formatDuration(stats.data.avg_reaction_shift_seconds) : "—"}
             loading={stats.isLoading}
           />
+          {/* Рейтинг — за всю историю, а не за смену: виден и при закрытой. */}
+          <MyRatingCard className="col-span-2" />
         </div>
 
         {showRegistrations && (

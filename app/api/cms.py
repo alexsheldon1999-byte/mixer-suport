@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.api.deps import (
@@ -73,6 +73,7 @@ def _reaction_seconds(row: dict) -> float:
 
 @router.get("")
 def list_cms(
+    request: Request,
     tournament: str | None = None,
     su: User = Depends(require_superuser),
     users: UserRepository = Depends(get_users),
@@ -103,12 +104,18 @@ def list_cms(
                 **_cm_info(user, live.get(user.id, 0)),
                 "open_count": 0, "closed_today": 0, "avg_reaction_today_seconds": None,
             })
-    for cm in users.list_by_role("cm"):
+    support = users.list_by_role("cm")
+    # Рейтинг — за всю историю и по всем турнирам, одним запросом на весь
+    # список. Контур из ?tournament= на него не влияет намеренно.
+    ratings = request.app.state.csat.ratings([cm.id for cm in support])
+    for cm in support:
+        rating = ratings[cm.id]
         roster.append({
             **_cm_info(cm, live.get(cm.id, 0)),
             "open_count": open_counts.get(cm.id, 0),
             "closed_today": closed_today.get(cm.id, 0),
             "avg_reaction_today_seconds": _avg(reaction_by_cm.get(cm.id, [])),
+            "rating": {"average_rating": rating["average_rating"], "rating_count": rating["rating_count"]},
         })
     return {"cms": roster}
 

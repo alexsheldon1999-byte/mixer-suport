@@ -18,11 +18,17 @@ from app.services.shifts import shift_bounds
 from app.services.tournaments import registration_enabled, tournament_label
 from app.storage.comments import ChannelCommentRepository
 from app.storage.registrations import RegistrationRepository
-from app.storage.tickets import OPEN_STATUSES, UNAUTHORIZED, TicketRepository
+from app.storage.tickets import DISCARDED, OPEN_STATUSES, UNAUTHORIZED, CloseRefused, TicketRepository
+
+__all__ = ["CloseRefused", "TicketClosedError", "ChannelNotConfiguredError", "TicketService"]
 
 
 class ChannelNotConfiguredError(RuntimeError):
     """Raised when replying to a ticket whose platform adapter is missing."""
+
+
+class TicketClosedError(RuntimeError):
+    """Ответ в закрытое обращение. Разговор окончен — у игрока уже опрос."""
 
 
 def _attachment_type(mime: str) -> str:
@@ -75,7 +81,9 @@ class TicketService:
         direct_autoreply=None,  # tournament → текст автоответа вместо тикета
         invites=None,  # промокоды: по ним игрок регистрируется в турнире
         closed_dm=None,  # tournament → ответ для закрытой лички бота (None — открыта)
+        csat=None,  # оценки поддержки: None — закрытие работает как прежде
     ) -> None:
+        self.csat = csat
         self.tickets = tickets
         self.adapters = adapters
         self.registrations = registrations
@@ -668,10 +676,19 @@ class TicketService:
             logger.warning("send timed out, storing unconfirmed", extra=context)
             return OutboundResult(external_message_id=None)
 
+    @staticmethod
+    def _ensure_open(ticket: Ticket) -> None:
+        """Закрытое и убранное — не для ответов. Раньше ответ в закрытый тикет
+        молча переводил его обратно «в работу», а у игрока в это время уже
+        висел опрос об оценке."""
+        if ticket.status in ("closed", DISCARDED):
+            raise TicketClosedError("обращение закрыто — ответить в него нельзя")
+
     def reply(self, ticket_id: int, cm_id: int, text: str) -> Ticket | None:
         ticket = self.tickets.get_by_id(ticket_id)
         if ticket is None:
             return None
+        self._ensure_open(ticket)
 
         # The composer sends rich HTML — normalise to Telegram-safe HTML so the
         # send never 400s and the stored/rendered text is XSS-free.
@@ -706,6 +723,7 @@ class TicketService:
         ticket = self.tickets.get_by_id(ticket_id)
         if ticket is None:
             return None
+        self._ensure_open(ticket)
 
         caption = sanitize_telegram_html(caption) or None
         adapter = self._adapter_for(ticket)
@@ -739,8 +757,10 @@ class TicketService:
     ) -> Ticket | None:
         """Send a script as consecutive messages: text-before → photo → text-after.
         In Telegram these stack together and look like an inline image."""
-        if self.tickets.get_by_id(ticket_id) is None:
+        ticket = self.tickets.get_by_id(ticket_id)
+        if ticket is None:
             return None
+        self._ensure_open(ticket)
         marker = SCRIPT_IMAGE_MARKER
         if image and marker in content:
             before, after = content.split(marker, 1)
@@ -778,10 +798,26 @@ class TicketService:
         self.tickets.set_waiting(ticket.id, None, None)
 
     def close(self, ticket_id: int, cm_id: int, category: str | None = None) -> Ticket | None:
-        self.tickets.close(ticket_id, cm_id, category)
+        """Закрыть обращение (см. TicketRepository.close — проверки там).
+
+        Повторное закрытие ничего не меняет и никому ничего не шлёт. Опрос
+        оценки, если функция включена, пишется в базу той же транзакцией, а
+        отправляет его фоновый цикл: сетевой вызов внутри закрытия задержал бы
+        ответ панели и мог бы откатить уже сделанное.
+        """
+        hook = self.csat.close_hook() if self.csat is not None else None
+        changed = self.tickets.close(ticket_id, cm_id, category, on_closed=hook)
         ticket = self.tickets.get_by_id(ticket_id)
+        if not changed:
+            return ticket
         self._sheets_sync(ticket)
-        self._close_conversation(ticket)
+        if hook is None or hook.survey_id is None:
+            # Без опроса — прежнее поведение: уведомить и (Discord) закрыть тред.
+            # С опросом закрывающее сообщение — сама карточка оценки, а тред
+            # остаётся открытым до ответа или конца срока.
+            self._close_conversation(ticket)
+        else:
+            logger.info("csat survey queued", extra={"_ticket_id": ticket_id, "_survey": hook.survey_id})
         return ticket
 
     def _close_conversation(self, ticket: Ticket | None) -> None:
