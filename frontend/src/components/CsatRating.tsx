@@ -16,10 +16,15 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import {
   ApiError, excludeReview, getCmRating, getCmReviews, getCsatProblems, getCsatSettings,
-  getMyRating, getReviewEvents, restoreReview, retryCsatSurvey, updateCsatSettings,
+  getMyRating, getReviewEvents, restoreReview, retryCsatArchive, retryCsatSurvey, updateCsatSettings,
   type CsatRating, type CsatReview, type CsatSettings, type CsatSettingsPatch,
 } from "@/lib/api";
 import { TOURNAMENTS, type TournamentId } from "@/lib/tournaments";
+
+/** Оценки приходят в фоне, независимо от открытой вкладки. Раз в минуту на
+ *  видимой странице и при возврате к ней — достаточно; WebSocket ради этого не
+ *  нужен. На скрытой вкладке TanStack Query опрос сам приостанавливает. */
+export const RATING_REFRESH = { refetchInterval: 60_000, refetchOnWindowFocus: true } as const;
 import { cn } from "@/lib/utils";
 
 /** Две цифры после точки — как договорились показывать рейтинг. Считается
@@ -87,7 +92,7 @@ export function RatingInline({ rating }: { rating?: { average_rating: number | n
 /** «Мой рейтинг» на дашборде менеджера. Не зависит от смены: оценки копятся
  *  за всю историю, и закрытая смена их не обнуляет. */
 export function MyRatingCard({ className }: { className?: string }) {
-  const { data, isLoading, isError } = useQuery({ queryKey: ["csat", "me"], queryFn: getMyRating });
+  const { data, isLoading, isError } = useQuery({ queryKey: ["csat", "me"], queryFn: getMyRating, ...RATING_REFRESH });
   return (
     <Card className={cn("min-w-0", className)}>
       <CardContent className="flex min-w-0 items-center gap-3 p-4 sm:gap-4 sm:p-5">
@@ -163,11 +168,12 @@ export function CmRatingSection({ cmId }: { cmId: number }) {
   const [moderate, setModerate] = useState<CsatReview | null>(null);
   const [audit, setAudit] = useState<CsatReview | null>(null);
 
-  const rating = useQuery({ queryKey: ["csat", "cm", cmId], queryFn: () => getCmRating(cmId) });
+  const rating = useQuery({ queryKey: ["csat", "cm", cmId], queryFn: () => getCmRating(cmId), ...RATING_REFRESH });
   const reviews = useQuery({
     queryKey: ["csat", "reviews", cmId, page, score, tournament, order],
     queryFn: () => getCmReviews(cmId, { page, score, reviewTournament: tournament || null, order }),
     placeholderData: (prev) => prev,
+    ...RATING_REFRESH,
   });
   const pages = reviews.data ? Math.max(1, Math.ceil(reviews.data.total / reviews.data.page_size)) : 1;
 
@@ -432,7 +438,7 @@ const NUMERIC_FIELDS: { key: NumericKey; label: string; unit: string }[] = [
 export function CsatSettingsCard() {
   const qc = useQueryClient();
   const settings = useQuery({ queryKey: ["csat", "settings"], queryFn: getCsatSettings });
-  const problems = useQuery({ queryKey: ["csat", "problems"], queryFn: getCsatProblems });
+  const problems = useQuery({ queryKey: ["csat", "problems"], queryFn: getCsatProblems, ...RATING_REFRESH });
   const [draft, setDraft] = useState<Partial<Record<NumericKey, string>>>({});
 
   const save = useMutation({
@@ -452,6 +458,19 @@ export function CsatSettingsCard() {
       qc.invalidateQueries({ queryKey: ["csat", "settings"] });
     },
     onError: (e) => toast.error(e instanceof ApiError ? e.message : "Не удалось повторить"),
+  });
+
+  const retryArchive = useMutation({
+    mutationFn: retryCsatArchive,
+    onSuccess: (res) => {
+      toast.success(res.queued ? "Архивирование треда поставлено в очередь" : "Архивирование уже в очереди");
+      qc.invalidateQueries({ queryKey: ["csat", "problems"] });
+      qc.invalidateQueries({ queryKey: ["csat", "settings"] });
+    },
+    onError: (e) => {
+      toast.error(e instanceof ApiError ? e.message : "Не удалось повторить архивирование");
+      qc.invalidateQueries({ queryKey: ["csat", "problems"] });
+    },
   });
 
   const data: CsatSettings | undefined = settings.data;
@@ -553,14 +572,24 @@ export function CsatSettingsCard() {
                       <Badge variant="secondary">{PLATFORM[s.platform] ?? s.platform}</Badge>
                       <span className="text-xs text-muted-foreground">
                         {s.delivery_state === "failed" ? "не доставлен"
-                          : s.delivery_state === "unknown" ? "доставка не подтверждена"
+                          : s.delivery_state === "unknown" ? "доставка не подтверждена — повтор не делается, чтобы не прислать дубль"
                           : "тред не архивирован"}
                         {s.last_error && ` · ${s.last_error}`}
                       </span>
-                      {s.delivery_state === "failed" && (
+                      {s.delivery_state === "failed" && s.thread_state !== "gone" && (
                         <Button size="sm" variant="outline" className="h-7"
                           disabled={retry.isPending} onClick={() => retry.mutate(s.id)}>
-                          <RefreshCw /> Повторить
+                          {retry.isPending && retry.variables === s.id
+                            ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                          Повторить отправку
+                        </Button>
+                      )}
+                      {s.platform === "discord" && s.thread_state === "failed" && (
+                        <Button size="sm" variant="outline" className="h-7"
+                          disabled={retryArchive.isPending} onClick={() => retryArchive.mutate(s.id)}>
+                          {retryArchive.isPending && retryArchive.variables === s.id
+                            ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                          Повторить архивирование
                         </Button>
                       )}
                     </li>

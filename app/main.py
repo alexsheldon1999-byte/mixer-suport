@@ -124,6 +124,11 @@ async def lifespan(app: FastAPI):
 
     sheets_service = build_sheets_service(db, users, settings)
     tickets_repo = TicketRepository(db)
+    # Резервирования отправки, оставшиеся от прежнего процесса: их потоки
+    # мертвы, и держать из-за них тикеты незакрываемыми нельзя.
+    recovered = tickets_repo.recover_send_ops()
+    if recovered:
+        logger.warning("interrupted reply reservations released", extra={"_count": recovered})
     # Заводится до сервиса: по нему решается, кого будить уведомлением.
     cm_shifts = CmShiftRepository(db)
     service = TicketService(

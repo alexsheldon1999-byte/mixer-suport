@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
+import socket
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.models import Ticket, TicketMessage
@@ -21,11 +25,28 @@ DISCARDED = "discarded"
 
 
 class CloseRefused(Exception):
-    """Закрытие отклонено: 'not_found' | 'not_closable' | 'not_owner'."""
+    """Закрытие отклонено: 'not_found' | 'not_closable' | 'not_owner' | 'sending'."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+# Финальные статусы: из них обращение не возвращается в работу ни одним
+# путём — ни ответом, ни взятием, ни отказом.
+FINAL_STATUSES = ("closed", DISCARDED)
+
+# Сколько живёт резервирование отправки. Самый долгий вызов мессенджера —
+# 60 с на файл; скрипт — несколько вызовов подряд. С запасом.
+SEND_LEASE_SECONDS = 300
+
+# Процесс, который ставит резервирования. Меняется при каждом запуске:
+# по нему web-процесс при старте узнаёт записи своих мёртвых предшественников.
+PROCESS_OWNER = f"{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(4)}"
+
+
+def _later(seconds: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 # С какого момента идёт секундомер реакции менеджера. Один текст на все запросы:
 # время реакции считают и дашборд, и журнал SLA, и разойтись они не имеют права.
@@ -825,7 +846,8 @@ class TicketRepository:
                     first_claim_by_cm_id = CASE
                         WHEN first_claim_by_cm_id IS NULL AND carried_over_at_utc IS NULL
                         THEN ? ELSE first_claim_by_cm_id END
-                WHERE id = ? AND assigned_cm_id IS NULL AND status != 'unauthorized'
+                WHERE id = ? AND assigned_cm_id IS NULL
+                  AND status NOT IN ('unauthorized', 'closed', 'discarded')
                 """,
                 (cm_id, now, now, now, cm_id, ticket_id),
             )
@@ -850,6 +872,7 @@ class TicketRepository:
                     released_at_utc = ?, released_by_cm_id = ?,
                     last_activity_at_utc = ?
                 WHERE id = ? AND assigned_cm_id = ?
+                  AND status NOT IN ('closed', 'discarded')
                 """,
                 (now, cm_id, now, ticket_id, cm_id),
             )
@@ -882,9 +905,11 @@ class TicketRepository:
         """
         now = utc_now_iso()
         with self.db.connect() as conn:
+            # Закрытое и убранное тоже не трогаем: поздно завершившаяся
+            # отправка не должна возвращать их в работу.
             conn.execute(
-                "UPDATE tickets SET status = CASE WHEN status = ? THEN status ELSE ? END, "
-                "last_activity_at_utc = ? WHERE id = ?",
+                "UPDATE tickets SET status = CASE WHEN status IN (?, 'closed', 'discarded') "
+                "THEN status ELSE ? END, last_activity_at_utc = ? WHERE id = ?",
                 (UNAUTHORIZED, status, now, ticket_id),
             )
 
@@ -908,6 +933,151 @@ class TicketRepository:
                 (DISCARDED, now, cm_id, now, ticket_id, *OPEN_STATUSES),
             )
             return cursor.rowcount > 0
+
+    # ------------------------------------------------- отправка ответов
+    def begin_send(self, ticket_id: int, cm_id: int, owner: str = PROCESS_OWNER) -> int | None:
+        """Зарезервировать отправку ответа. None — обращение уже в финальном
+        статусе (или его нет), отвечать нельзя.
+
+        Короткая транзакция до сетевого вызова: сам вызов идёт без неё."""
+        now = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+            if row is None or row["status"] in FINAL_STATUSES:
+                return None
+            cur = conn.execute(
+                "INSERT INTO ticket_send_ops (ticket_id, cm_id, owner, started_at_utc, lease_until_utc) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (ticket_id, cm_id, owner, now, _later(SEND_LEASE_SECONDS)),
+            )
+            return int(cur.lastrowid)
+
+    def finish_send(
+        self, op_id: int, ticket_id: int, cm_id: int, *, text: str | None,
+        attachments: list[dict[str, Any]] | None, external_message_id: str | None,
+        release: bool = True,
+    ) -> bool:
+        """Зафиксировать отправленный ответ одной транзакцией.
+
+        Сообщение пишется в переписку всегда: оно реально ушло человеку. А
+        вот взятие, первая реакция и статус «в работе» применяются, только
+        если резервирование всё ещё активно (fencing) и обращение не в
+        финальном статусе. Возвращает, применились ли они."""
+        now = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO ticket_messages (
+                    ticket_id, direction, author_type, author_cm_id, text,
+                    attachments_json, external_message_id, dedup_key, created_at_utc
+                ) VALUES (?, 'out', 'cm', ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    ticket_id, cm_id, text[:4000] if text else None,
+                    json.dumps(attachments, ensure_ascii=False) if attachments else None,
+                    external_message_id, now,
+                ),
+            )
+            op = conn.execute("SELECT state FROM ticket_send_ops WHERE id = ?", (op_id,)).fetchone()
+            if op is None or op["state"] != "active":
+                return False
+            # Взятие — только у свободного и рабочего обращения.
+            conn.execute(
+                """
+                UPDATE tickets
+                SET assigned_cm_id = ?, claimed_at_utc = ?, status = 'in_progress',
+                    first_claim_at_utc = CASE
+                        WHEN first_claim_at_utc IS NULL AND carried_over_at_utc IS NULL
+                        THEN ? ELSE first_claim_at_utc END,
+                    first_claim_by_cm_id = CASE
+                        WHEN first_claim_by_cm_id IS NULL AND carried_over_at_utc IS NULL
+                        THEN ? ELSE first_claim_by_cm_id END
+                WHERE id = ? AND assigned_cm_id IS NULL
+                  AND status NOT IN ('unauthorized', 'closed', 'discarded')
+                """,
+                (cm_id, now, now, cm_id, ticket_id),
+            )
+            conn.execute(
+                """
+                UPDATE tickets SET first_response_at_utc = ?, first_response_by_cm_id = ?
+                WHERE id = ? AND first_response_at_utc IS NULL AND carried_over_at_utc IS NULL
+                  AND status NOT IN ('unauthorized', 'closed', 'discarded')
+                """,
+                (now, cm_id, ticket_id),
+            )
+            conn.execute(
+                """
+                UPDATE tickets
+                SET status = CASE WHEN status IN ('unauthorized', 'closed', 'discarded')
+                                  THEN status ELSE 'in_progress' END,
+                    last_activity_at_utc = ?,
+                    waiting_for = CASE WHEN status IN ('closed', 'discarded') THEN waiting_for ELSE NULL END,
+                    waiting_since_utc = CASE WHEN status IN ('closed', 'discarded') THEN waiting_since_utc ELSE NULL END
+                WHERE id = ?
+                """,
+                (now, ticket_id),
+            )
+            if release:
+                conn.execute(
+                    "UPDATE ticket_send_ops SET state = 'done', finished_at_utc = ? WHERE id = ? AND state = 'active'",
+                    (now, op_id),
+                )
+            return True
+
+    def end_send(self, op_id: int, state: str = "done") -> None:
+        """Снять резервирование: 'done' — успешно, 'failed' — отправка упала."""
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE ticket_send_ops SET state = ?, finished_at_utc = ? WHERE id = ? AND state = 'active'",
+                (state, utc_now_iso(), op_id),
+            )
+
+    def recover_send_ops(self, owner: str = PROCESS_OWNER) -> int:
+        """При старте web-процесса: резервирования прежних процессов мертвы.
+
+        Не по таймеру, а по владельцу: прежний процесс уже не может ничего
+        отправить. Если же его ответ всё-таки придёт (второй процесс на той же
+        базе), finish_send увидит неактивное резервирование и статус не тронет."""
+        with self.db.connect() as conn:
+            cur = conn.execute(
+                "UPDATE ticket_send_ops SET state = 'interrupted', finished_at_utc = ? "
+                "WHERE state = 'active' AND owner != ?",
+                (utc_now_iso(), owner),
+            )
+            return cur.rowcount
+
+    def discord_thread_closed(self, tournament: str, thread_id: str) -> bool:
+        """Тред Discord принадлежит закрытому обращению и открытого в нём нет.
+
+        ponytail: json_extract по conversation_ref без индекса — тикетов
+        Discord сотни. Если станет медленно, хранить thread_id колонкой."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT status FROM tickets
+                WHERE platform = 'discord' AND tournament = ?
+                  AND CAST(json_extract(conversation_ref, '$.channel_id') AS TEXT) = ?
+                """,
+                (tournament, str(thread_id)),
+            ).fetchall()
+        statuses = {r["status"] for r in rows}
+        return bool(statuses) and not (statuses & {*OPEN_STATUSES, UNAUTHORIZED})
+
+    def discord_thread_has_no_open(self, tournament: str, thread_id: str) -> bool:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT 1 FROM tickets
+                WHERE platform = 'discord' AND tournament = ?
+                  AND CAST(json_extract(conversation_ref, '$.channel_id') AS TEXT) = ?
+                  AND status IN ({','.join('?' * len(OPEN_STATUSES))}, ?)
+                LIMIT 1
+                """,
+                (tournament, str(thread_id), *OPEN_STATUSES, UNAUTHORIZED),
+            ).fetchone()
+        return row is None
 
     def close(
         self, ticket_id: int, cm_id: int, category: str | None = None, on_closed=None,
@@ -938,6 +1108,19 @@ class TicketRepository:
                 raise CloseRefused("not_closable")
             if row["assigned_cm_id"] is not None and row["assigned_cm_id"] != cm_id:
                 raise CloseRefused("not_owner")
+            # Идёт отправка ответа — закрыть сейчас значило бы получить
+            # ответ после «обращение закрыто». Просроченные резервирования
+            # гасятся здесь же: их итог уже не применится (см. finish_send).
+            conn.execute(
+                "UPDATE ticket_send_ops SET state = 'expired', finished_at_utc = ? "
+                "WHERE ticket_id = ? AND state = 'active' AND lease_until_utc < ?",
+                (now, ticket_id, now),
+            )
+            if conn.execute(
+                "SELECT 1 FROM ticket_send_ops WHERE ticket_id = ? AND state = 'active' LIMIT 1",
+                (ticket_id,),
+            ).fetchone():
+                raise CloseRefused("sending")
             cur = conn.execute(
                 """
                 UPDATE tickets

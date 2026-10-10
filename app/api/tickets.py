@@ -22,6 +22,8 @@ _CLOSE_REFUSED = {
     "not_found": (status.HTTP_404_NOT_FOUND, "ticket not found"),
     "not_closable": (status.HTTP_409_CONFLICT, "Обращение убрано как флуд — закрыть его нельзя."),
     "not_owner": (status.HTTP_403_FORBIDDEN, "Обращение закреплено за другим менеджером."),
+    "sending": (status.HTTP_409_CONFLICT,
+                "Сообщение ещё отправляется — закройте обращение через несколько секунд."),
 }
 
 

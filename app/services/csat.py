@@ -3,7 +3,10 @@
 Жизненный цикл опроса:
 
     закрытие тикета ──(та же транзакция)──► опрос pending
-    фоновый цикл: pending → sending → sent | unknown (ответ потерян) | failed
+    фоновый цикл: pending → sending → sent | unknown (исход неизвестен) | failed
+                  sending без живого обработчика → unknown (НЕ повтор)
+                  unknown в Discord → сверка с тредом → sent | pending
+                  unknown в Telegram остаётся unknown (истории сообщений у бота нет)
     игрок: 5★ → голос принят, конец; 1–4★ → голос принят, ждём комментарий
            комментарий | «пропустить» | срок комментария → конец
     срок опроса без голоса → expired (рейтинг не меняется)
@@ -51,8 +54,9 @@ DEFAULTS: dict[str, Any] = {
     SETTING_COMMENT_MAX: 1000,
 }
 
-# Пределы настроек. Discord ограничен сутками: встроенный автоархив треда по
-# умолчанию тоже сутки, и опрос дольше него упирался бы в закрытый тред.
+# Пределы настроек. Discord ограничен сутками: тред держится открытым ради
+# опроса, а автоархив треда ставится на неделю (см. DiscordClient.prepare_thread)
+# — с большим запасом, чтобы Discord не закрыл тред раньше нашего расписания.
 LIMITS: dict[str, tuple[int, int]] = {
     SETTING_DISCORD_VOTE: (5, 1440),
     SETTING_TELEGRAM_VOTE: (5, 10080),
@@ -210,8 +214,44 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def classify_send_error(exc: Exception) -> str:
+    """Что известно об отправке, упавшей с этим исключением.
+
+    * 'retry'   — запрос заведомо не обработан: соединение не установилось
+                  или не ушло тело (urllib заворачивает это в URLError), либо
+                  платформа просит подождать (429). Повтор безопасен.
+    * 'failed'  — платформа отказала окончательно (4xx): повтор бесполезен.
+    * 'gone'    — тред удалён.
+    * 'unknown' — запрос мог быть обработан: таймаут чтения, обрыв после
+                  отправки, 5xx, ошибка разбора ответа, что угодно ещё.
+                  Повтор без проверки рискует второй карточкой.
+    """
+    if isinstance(exc, ThreadGone):
+        return "gone"
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 429:
+            return "retry"
+        if exc.code >= 500:
+            return "unknown"
+        return "failed"
+    if isinstance(exc, urllib.error.URLError):
+        return "retry"
+    return "unknown"
+
+
 MAX_DELIVERY_ATTEMPTS = 5
 MAX_ARCHIVE_ATTEMPTS = 6
+MAX_RECONCILE_ATTEMPTS = 3
 LEASE_SECONDS = 120
 
 
@@ -255,15 +295,21 @@ class CsatService:
 
     # ------------------------------------------------------- background
     def run_once(self, now: datetime | None = None) -> dict:
-        """Один проход фонового цикла: отправка, сроки, архив. Идемпотентен —
-        его можно звать из любого процесса и сколько угодно раз."""
+        """Один проход фонового цикла: восстановление, отправка, сверка,
+        сроки, архив. Идемпотентен — его можно звать из любого процесса и
+        сколько угодно раз."""
         now = now or self.clock()
         config = self.config()
-        result = {"sent": 0, "expired": 0, "comment_expired": 0, "archived": 0, "cancelled": 0}
+        result = {"recovered": 0, "sent": 0, "reconciled": 0, "expired": 0,
+                  "comment_expired": 0, "archived": 0, "cancelled": 0}
+        result["recovered"] = len(self.repo.recover_stale_sending(
+            _iso(now), lambda platform: _iso(now + timedelta(minutes=config.vote_minutes(platform)))
+        ))
         if config.enabled:
             result["sent"] = self.deliver_due(now, config)
         else:
             result["cancelled"] = self.repo.cancel_pending(_iso(now))
+        result["reconciled"] = self.reconcile_due(now, config)
         expired = self.repo.expire_votes(_iso(now))
         result["expired"] = len(expired)
         for survey in expired:
@@ -282,38 +328,90 @@ class CsatService:
         return sent
 
     def _deliver(self, survey: dict, now: datetime, config: CsatConfig) -> bool:
+        attempt = survey["delivery_attempt_id"]
+        context = {"_survey": survey["id"], "_ticket_id": survey["ticket_id"],
+                   "_platform": survey["platform"], "_tournament": survey["tournament"],
+                   "_op": "csat_deliver"}
         adapter = self.resolve_adapter(survey["platform"], survey["tournament"])
         sender = getattr(adapter, "send_survey", None)
         if sender is None:
             self.repo.mark_delivery_failed(
-                survey["id"], error="канал не настроен в этом процессе", now=_iso(now))
+                survey["id"], attempt, error="канал не настроен в этом процессе", now=_iso(now))
+            logger.warning("csat survey channel missing", extra=context)
             return False
         ref = json.loads(survey["conversation_ref"])
         text = DISCORD_SURVEY_TEXT if survey["platform"] == "discord" else TELEGRAM_SURVEY_TEXT
         expires = _iso(now + timedelta(minutes=config.vote_minutes(survey["platform"])))
         try:
             result = sender(ref, text, survey["token"])
-        except TimeoutError:
-            # Запрос ушёл, подтверждения нет. Повтор дал бы дубль у человека,
-            # поэтому опрос считается отправленным «без подтверждения».
-            self.repo.mark_sent(survey["id"], message_id=None, sent_at=_iso(now),
-                                expires_at=expires, unknown=True, now=_iso(now))
-            logger.warning("csat survey delivery unconfirmed", extra={"_survey": survey["id"]})
-            return False
         except Exception as exc:
-            permanent = isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 403, 404)
-            if permanent or survey["delivery_attempts"] >= MAX_DELIVERY_ATTEMPTS:
-                self.repo.mark_delivery_failed(survey["id"], error=str(exc), now=_iso(now))
-            else:
-                backoff = timedelta(minutes=2 ** (survey["delivery_attempts"] - 1))
-                self.repo.mark_delivery_retry(survey["id"], error=str(exc),
-                                              next_at=_iso(now + backoff), now=_iso(now))
+            outcome = classify_send_error(exc)
+            error = f"{type(exc).__name__}: {exc}"
             logger.warning("csat survey delivery failed",
-                           extra={"_survey": survey["id"], "_error": str(exc)})
+                           extra={**context, "_outcome": outcome, "_error": error})
+            if outcome == "unknown":
+                # Запрос мог дойти. Повтор без проверки дал бы вторую карточку.
+                self.repo.mark_unknown(survey["id"], attempt, error=error, sent_at=_iso(now),
+                                       expires_at=expires, now=_iso(now))
+            elif outcome == "retry" and survey["delivery_attempts"] < MAX_DELIVERY_ATTEMPTS:
+                backoff = timedelta(minutes=2 ** (survey["delivery_attempts"] - 1))
+                self.repo.mark_delivery_retry(survey["id"], attempt, error=error,
+                                              next_at=_iso(now + backoff), now=_iso(now))
+            else:
+                self.repo.mark_delivery_failed(survey["id"], attempt, error=error, now=_iso(now),
+                                               gone=outcome == "gone")
             return False
-        self.repo.mark_sent(survey["id"], message_id=result.external_message_id, sent_at=_iso(now),
-                            expires_at=expires, unknown=False, now=_iso(now))
+        if not self.repo.mark_sent(survey["id"], attempt, message_id=result.external_message_id,
+                                   sent_at=_iso(now), expires_at=expires, now=_iso(now)):
+            # Попытку у нас отобрали (восстановление решило, что мы пропали).
+            # Пишем в журнал: карточка ушла, а записать это уже нельзя.
+            logger.warning("csat delivery result fenced off", extra=context)
+            return False
         return True
+
+    def reconcile_due(self, now: datetime, config: CsatConfig | None = None) -> int:
+        """Сверка опросов Discord с неизвестным исходом отправки.
+
+        Discord хранит историю треда, поэтому вопрос «дошла ли карточка»
+        решаем: ищем сообщение бота с кнопками этого опроса. Нашли — опрос
+        отправлен (срок голоса — от времени карточки). Достоверно не нашли —
+        повторная отправка безопасна. Сверка не удалась — пробуем позже.
+        В Telegram истории нет: там `unknown` остаётся до конца срока.
+        """
+        config = config or self.config()
+        lease = _iso(now + timedelta(seconds=LEASE_SECONDS))
+        resolved = 0
+        for survey in self.repo.claim_reconciles(_iso(now), lease, MAX_RECONCILE_ATTEMPTS):
+            attempt = survey["delivery_attempt_id"]
+            adapter = self.resolve_adapter(survey["platform"], survey["tournament"])
+            finder = getattr(adapter, "find_survey_message", None)
+            if finder is None:
+                self.repo.release_reconcile(survey["id"], attempt, error="канал не настроен в этом процессе",
+                                            next_at=_iso(now + timedelta(minutes=5)))
+                continue
+            try:
+                found = finder(json.loads(survey["conversation_ref"]), survey["token"])
+            except ThreadGone:
+                # Треда нет — голосовать негде, архивировать нечего.
+                self.repo.mark_delivery_failed(survey["id"], attempt, error="тред удалён",
+                                               now=_iso(now), gone=True)
+                continue
+            except Exception as exc:
+                self.repo.release_reconcile(survey["id"], attempt, error=f"сверка: {exc}",
+                                            next_at=_iso(now + timedelta(minutes=1)))
+                logger.info("csat reconcile failed", extra={"_survey": survey["id"], "_error": str(exc)})
+                continue
+            if found:
+                message_id, sent_at = found
+                sent_dt = _parse_iso(sent_at) or now
+                expires = _iso(sent_dt + timedelta(minutes=config.vote_minutes(survey["platform"])))
+                ok = self.repo.resolve_unknown(survey["id"], attempt, found=True, message_id=message_id,
+                                               sent_at=_iso(sent_dt), expires_at=expires, now=_iso(now))
+            else:
+                ok = self.repo.resolve_unknown(survey["id"], attempt, found=False, message_id=None,
+                                               sent_at=None, expires_at=None, now=_iso(now))
+            resolved += 1 if ok else 0
+        return resolved
 
     def archive_due(self, now: datetime, survey_id: int | None = None) -> int:
         lease = _iso(now + timedelta(seconds=LEASE_SECONDS))
@@ -457,19 +555,27 @@ class CsatService:
         же человека в том же чате. Любое другое сообщение идёт обычным путём."""
         reply_to = message.get("reply_to_message") or {}
         prompt_id = reply_to.get("message_id")
-        if prompt_id is None:
-            return False
-        survey = self.repo.find_comment_prompt("telegram", tournament, str(prompt_id))
-        if survey is None:
+        chat_id = (message.get("chat") or {}).get("id")
+        if prompt_id is None or chat_id is None:
             return False
         sender = str((message.get("from") or {}).get("id", ""))
+        # Ключ — (бот, чат, сообщение): номер сообщения уникален только в чате.
+        # Из совпадений берём опрос этого человека, который ждёт комментарий;
+        # срок проверяется ещё раз при записи.
+        candidates = [
+            s for s in self.repo.find_comment_prompt("telegram", tournament, str(chat_id), str(prompt_id))
+            if s["external_user_id"] == sender
+        ]
+        # Срок — здесь же, а не только фоновым циклом: иначе судьба опоздавшего
+        # ответа зависела бы от того, успел ли цикл пройти.
+        now = _iso(self.clock())
+        survey = next((s for s in candidates if s["comment_state"] == "awaiting"
+                       and (s["comment_due_at_utc"] or "") >= now), None)
+        if survey is None:
+            # Не наше приглашение, чужой человек, срок вышел или уже ответили —
+            # дальше это обычное сообщение.
+            return False
         ref = json.loads(survey["conversation_ref"])
-        chat_id = (message.get("chat") or {}).get("id")
-        if sender != survey["external_user_id"] or str(chat_id) != str(ref.get("chat_id")):
-            return False
-        if survey["comment_state"] != "awaiting":
-            # Срок вышел или уже ответили — дальше это обычное сообщение.
-            return False
         adapter = self.resolve_adapter("telegram", tournament)
         text = (message.get("text") or "").strip()
         if not text:
@@ -483,6 +589,9 @@ class CsatService:
         return True
 
     # ------------------------------------------------------------ Discord
+    def comment_limit(self) -> int:
+        return self.config().comment_max_length
+
     def blocks_thread(self, tournament: str, thread_id) -> bool:
         """Тред закрытого обращения, где ещё идёт опрос: сообщения в нём не
         заводят новый тикет и не будят ИИ."""

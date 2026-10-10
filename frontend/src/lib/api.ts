@@ -740,6 +740,11 @@ export const getCsatProblems = () => request<{ surveys: CsatProblem[] }>("/api/c
 export const retryCsatSurvey = (id: number) =>
   request<unknown>(`/api/csat/surveys/${id}/retry`, { method: "POST" });
 
+/** Повторить архивирование треда Discord после исчерпания попыток.
+ *  `queued: false` — задание уже стояло в очереди, второе не появилось. */
+export const retryCsatArchive = (id: number) =>
+  request<{ queued: boolean }>(`/api/csat/surveys/${id}/retry-archive`, { method: "POST" });
+
 export type StatsRange = "day" | "week" | "month";
 
 export interface ReactionBucket {

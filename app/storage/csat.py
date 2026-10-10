@@ -47,19 +47,21 @@ class CsatRepository:
         ).fetchone()
         if existing is not None:
             return int(existing["id"])
+        chat = json.loads(ticket["conversation_ref"]).get("chat_id")
         cursor = conn.execute(
             """
             INSERT INTO csat_surveys (
                 token, episode_key, ticket_id, ticket_code, platform, tournament, source,
                 external_user_id, cm_id, shift_id, closed_at_utc, created_at_utc,
-                conversation_ref, thread_id, next_attempt_at_utc, thread_state
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                conversation_ref, thread_id, next_attempt_at_utc, thread_state, chat_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 new_token(), episode, ticket["id"], ticket.get("ticket_code"), ticket["platform"],
                 ticket["tournament"], ticket.get("source"), ticket["external_user_id"], cm_id,
                 shift_id, closed_at, now, ticket["conversation_ref"], thread_id, now,
                 "open" if thread_id else "none",
+                str(chat) if chat is not None and ticket["platform"] == "telegram" else None,
             ),
         )
         survey_id = int(cursor.lastrowid)
@@ -102,45 +104,65 @@ class CsatRepository:
                 (platform, tournament, str(thread_id), *_THREAD_ACTIVE),
             ).fetchone())
 
-    def find_comment_prompt(self, platform: str, tournament: str, prompt_message_id: str) -> dict | None:
+    def any_thread_survey(self, platform: str, tournament: str, thread_id: str) -> bool:
+        """Был ли опрос в этом треде — в любом состоянии. Опросы переживают
+        удаление тикетов, поэтому по ним тред узнаётся и через полгода."""
         with self.db.connect() as conn:
-            return _row(conn.execute(
-                "SELECT * FROM csat_surveys WHERE platform = ? AND tournament = ? "
-                "AND comment_prompt_message_id = ? ORDER BY id DESC LIMIT 1",
-                (platform, tournament, str(prompt_message_id)),
-            ).fetchone())
+            return conn.execute(
+                "SELECT 1 FROM csat_surveys WHERE platform = ? AND tournament = ? AND thread_id = ? LIMIT 1",
+                (platform, tournament, str(thread_id)),
+            ).fetchone() is not None
 
-    # ------------------------------------------------------------ delivery
-    def claim_deliveries(self, now: str, lease_until: str, limit: int = 20) -> list[dict]:
-        """Захватить опросы к отправке.
-
-        Брошенная захваченная отправка (процесс упал посреди запроса) после
-        истечения аренды берётся снова. Повтор шлёт тот же опрос с тем же
-        токеном — это не новая анкета: голос по любой из копий один.
-        """
+    def find_comment_prompt(self, platform: str, tournament: str, chat_id: str,
+                            prompt_message_id: str) -> list[dict]:
+        """Опросы, чьё приглашение — сообщение `prompt_message_id` в чате
+        `chat_id`. message_id в Telegram уникален только внутри чата, поэтому
+        чат — часть ключа. Отдаём все совпадения: выбор по автору и состоянию
+        делает сервис, а не «последний по id»."""
         with self.db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 """
-                SELECT id FROM csat_surveys
-                WHERE (delivery_state = 'pending' AND COALESCE(next_attempt_at_utc, '') <= ?)
-                   OR (delivery_state = 'sending' AND delivery_lease_until < ?)
-                ORDER BY id LIMIT ?
+                SELECT * FROM csat_surveys
+                WHERE platform = ? AND tournament = ? AND comment_prompt_message_id = ?
+                  AND (chat_id = ?
+                       -- опросы до миграции 055, если заполнение их не задело
+                       OR (chat_id IS NULL
+                           AND CAST(json_extract(conversation_ref, '$.chat_id') AS TEXT) = ?))
+                ORDER BY id DESC
                 """,
-                (now, now, limit),
+                (platform, tournament, str(prompt_message_id), str(chat_id), str(chat_id)),
             ).fetchall()
-            ids = [int(r["id"]) for r in rows]
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------ delivery
+    #
+    # Каждая попытка получает своё поколение (delivery_attempt_id). Все записи
+    # итога условны по нему: обработчик, у которого попытку отобрали
+    # (восстановление после сбоя), уже ничего не перепишет.
+    #
+    # Зависшая отправка (`sending` с истёкшей арендой) НЕ отправляется снова:
+    # запрос мог дойти, и карточка уже у человека. Она уходит в `unknown`, а
+    # для Discord — на сверку с историей треда (см. сервис).
+
+    def claim_deliveries(self, now: str, lease_until: str, limit: int = 20) -> list[dict]:
+        """Захватить ещё не начатые отправки."""
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ids = [int(r["id"]) for r in conn.execute(
+                "SELECT id FROM csat_surveys WHERE delivery_state = 'pending' "
+                "AND COALESCE(next_attempt_at_utc, '') <= ? ORDER BY id LIMIT ?",
+                (now, limit),
+            ).fetchall()]
             claimed = []
             for survey_id in ids:
                 cur = conn.execute(
                     """
                     UPDATE csat_surveys
                        SET delivery_state = 'sending', delivery_lease_until = ?,
-                           delivery_attempts = delivery_attempts + 1
-                     WHERE id = ? AND (delivery_state = 'pending'
-                           OR (delivery_state = 'sending' AND delivery_lease_until < ?))
+                           delivery_attempts = delivery_attempts + 1, delivery_attempt_id = ?
+                     WHERE id = ? AND delivery_state = 'pending'
                     """,
-                    (lease_until, survey_id, now),
+                    (lease_until, new_token(), survey_id),
                 )
                 if cur.rowcount:
                     claimed.append(dict(conn.execute(
@@ -148,56 +170,202 @@ class CsatRepository:
                     ).fetchone()))
             return claimed
 
-    def mark_sent(self, survey_id: int, *, message_id: str | None, sent_at: str,
-                  expires_at: str, unknown: bool, now: str) -> bool:
-        """Отправка завершилась. `unknown` — запрос ушёл, подтверждения нет:
-        опрос, скорее всего, у человека, и повторять его нельзя."""
-        state = "unknown" if unknown else "sent"
+    def recover_stale_sending(self, now: str, expires_for) -> list[dict]:
+        """Отправки, чей обработчик пропал посреди запроса, → `unknown`.
+
+        Поколение сбрасывается — поздний ответ пропавшего обработчика не
+        запишется. Срок голоса отсчитывается от восстановления: карточка
+        могла дойти, и игрок должен успеть по ней проголосовать.
+        `expires_for(platform)` — срок голоса для платформы."""
+        done = []
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT id, platform FROM csat_surveys WHERE delivery_state = 'sending' "
+                "AND delivery_lease_until < ?",
+                (now,),
+            ).fetchall()
+            for row in rows:
+                cur = conn.execute(
+                    """
+                    UPDATE csat_surveys
+                       SET delivery_state = 'unknown', delivery_attempt_id = NULL,
+                           delivery_lease_until = NULL, next_attempt_at_utc = ?,
+                           sent_at_utc = COALESCE(sent_at_utc, ?),
+                           expires_at_utc = COALESCE(expires_at_utc, ?),
+                           last_error = 'обработчик отправки прервался, исход неизвестен'
+                     WHERE id = ? AND delivery_state = 'sending' AND delivery_lease_until < ?
+                    """,
+                    (now, now, expires_for(row["platform"]), row["id"], now),
+                )
+                if cur.rowcount:
+                    self._event(conn, int(row["id"]), "delivery_unknown", now=now,
+                                details={"reason": "stale_lease"})
+                    done.append(dict(conn.execute(
+                        "SELECT * FROM csat_surveys WHERE id = ?", (row["id"],)
+                    ).fetchone()))
+        return done
+
+    def mark_sent(self, survey_id: int, attempt_id: str, *, message_id: str | None, sent_at: str,
+                  expires_at: str, now: str) -> bool:
+        """Платформа подтвердила отправку. Игрок мог уже проголосовать по
+        карточке (тогда состояние уже `sent`) — id сообщения всё равно нужен."""
         with self.db.connect() as conn:
             cur = conn.execute(
                 """
                 UPDATE csat_surveys
-                   SET delivery_state = ?, message_id = ?, sent_at_utc = ?,
-                       expires_at_utc = ?, delivery_lease_until = NULL, last_error = ?
-                 WHERE id = ? AND delivery_state = 'sending'
+                   SET delivery_state = 'sent', message_id = ?, sent_at_utc = ?,
+                       expires_at_utc = COALESCE(expires_at_utc, ?),
+                       delivery_lease_until = NULL, last_error = NULL
+                 WHERE id = ? AND delivery_attempt_id = ? AND delivery_state IN ('sending', 'sent')
                 """,
-                (state, message_id, sent_at, expires_at,
-                 "нет подтверждения от мессенджера" if unknown else None, survey_id),
+                (message_id, sent_at, expires_at, survey_id, attempt_id),
             )
             if cur.rowcount:
-                self._event(conn, survey_id, "delivery_unknown" if unknown else "sent", now=now,
-                            details={"message_id": message_id})
+                self._event(conn, survey_id, "sent", now=now, details={"message_id": message_id})
             return cur.rowcount > 0
 
-    def mark_delivery_retry(self, survey_id: int, *, error: str, next_at: str, now: str) -> None:
+    def mark_unknown(self, survey_id: int, attempt_id: str, *, error: str, sent_at: str,
+                     expires_at: str, now: str) -> bool:
+        """Запрос ушёл, подтверждения нет: опрос, скорее всего, у человека,
+        и повторять его без проверки нельзя."""
         with self.db.connect() as conn:
-            conn.execute(
+            cur = conn.execute(
+                """
+                UPDATE csat_surveys
+                   SET delivery_state = 'unknown', sent_at_utc = ?, expires_at_utc = ?,
+                       delivery_lease_until = NULL, last_error = ?, next_attempt_at_utc = ?
+                 WHERE id = ? AND delivery_attempt_id = ? AND delivery_state = 'sending'
+                """,
+                (sent_at, expires_at, error[:500], now, survey_id, attempt_id),
+            )
+            if cur.rowcount:
+                self._event(conn, survey_id, "delivery_unknown", now=now, details={"error": error[:500]})
+            return cur.rowcount > 0
+
+    def mark_delivery_retry(self, survey_id: int, attempt_id: str, *, error: str, next_at: str,
+                            now: str) -> bool:
+        """Отказ, при котором запрос заведомо не обработан, — можно повторить."""
+        with self.db.connect() as conn:
+            cur = conn.execute(
                 """
                 UPDATE csat_surveys
                    SET delivery_state = 'pending', next_attempt_at_utc = ?,
                        delivery_lease_until = NULL, last_error = ?
-                 WHERE id = ? AND delivery_state = 'sending'
+                 WHERE id = ? AND delivery_attempt_id = ? AND delivery_state = 'sending'
                 """,
-                (next_at, error[:500], survey_id),
+                (next_at, error[:500], survey_id, attempt_id),
             )
-            self._event(conn, survey_id, "delivery_failed", now=now, details={"error": error[:500], "retry": True})
+            if cur.rowcount:
+                self._event(conn, survey_id, "delivery_failed", now=now,
+                            details={"error": error[:500], "retry": True})
+            return cur.rowcount > 0
 
-    def mark_delivery_failed(self, survey_id: int, *, error: str, now: str) -> None:
-        """Попытки кончились. Опрос остаётся для разбора; тред Discord, который
-        ради него держали открытым, уходит в архив."""
+    def mark_delivery_failed(self, survey_id: int, attempt_id: str | None, *, error: str, now: str,
+                             gone: bool = False) -> bool:
+        """Попытки кончились или отказ окончательный. Опрос остаётся для
+        разбора; тред Discord, который ради него держали открытым, уходит в
+        архив (а если треда больше нет — помечается `gone`)."""
+        if gone:
+            thread = "'gone'"
+        else:
+            thread = "CASE WHEN thread_state = 'open' THEN 'archive_due' ELSE thread_state END"
+        if attempt_id is None:
+            fence, fence_args = "delivery_attempt_id IS NULL", []
+        else:
+            fence, fence_args = "delivery_attempt_id = ?", [attempt_id]
         with self.db.connect() as conn:
-            conn.execute(
-                """
+            cur = conn.execute(
+                f"""
                 UPDATE csat_surveys
                    SET delivery_state = 'failed', delivery_lease_until = NULL, last_error = ?,
                        vote_state = CASE WHEN vote_state = 'awaiting' THEN 'cancelled' ELSE vote_state END,
-                       thread_state = CASE WHEN thread_state = 'open' THEN 'archive_due' ELSE thread_state END,
-                       archive_due_at_utc = CASE WHEN thread_state = 'open' THEN ? ELSE archive_due_at_utc END
-                 WHERE id = ? AND delivery_state = 'sending'
+                       archive_due_at_utc = CASE WHEN thread_state = 'open' THEN ? ELSE archive_due_at_utc END,
+                       thread_state = CASE WHEN thread_state IN ('open', 'archive_due', 'failed')
+                                           THEN {thread} ELSE thread_state END
+                 WHERE id = ? AND {fence} AND delivery_state IN ('sending', 'unknown')
                 """,
-                (error[:500], now, survey_id),
+                (error[:500], now, survey_id, *fence_args),
             )
-            self._event(conn, survey_id, "delivery_failed", now=now, details={"error": error[:500], "retry": False})
+            if cur.rowcount:
+                self._event(conn, survey_id, "delivery_failed", now=now,
+                            details={"error": error[:500], "retry": False, "gone": gone})
+            return cur.rowcount > 0
+
+    def claim_reconciles(self, now: str, lease_until: str, max_attempts: int,
+                         limit: int = 10) -> list[dict]:
+        """Опросы Discord с неизвестным исходом, которые пора сверить с тредом."""
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ids = [int(r["id"]) for r in conn.execute(
+                """
+                SELECT id FROM csat_surveys
+                WHERE platform = 'discord' AND delivery_state = 'unknown'
+                  AND vote_state = 'awaiting' AND reconcile_attempts < ?
+                  AND COALESCE(next_attempt_at_utc, '') <= ?
+                  AND COALESCE(delivery_lease_until, '') < ?
+                ORDER BY id LIMIT ?
+                """,
+                (max_attempts, now, now, limit),
+            ).fetchall()]
+            claimed = []
+            for survey_id in ids:
+                cur = conn.execute(
+                    """
+                    UPDATE csat_surveys
+                       SET delivery_lease_until = ?, delivery_attempt_id = ?,
+                           reconcile_attempts = reconcile_attempts + 1
+                     WHERE id = ? AND delivery_state = 'unknown'
+                       AND COALESCE(delivery_lease_until, '') < ?
+                    """,
+                    (lease_until, new_token(), survey_id, now),
+                )
+                if cur.rowcount:
+                    claimed.append(dict(conn.execute(
+                        "SELECT * FROM csat_surveys WHERE id = ?", (survey_id,)
+                    ).fetchone()))
+            return claimed
+
+    def resolve_unknown(self, survey_id: int, attempt_id: str, *, found: bool, message_id: str | None,
+                        sent_at: str | None, expires_at: str | None, now: str) -> bool:
+        """Итог сверки: карточка найдена → `sent` с её временем; достоверно
+        не найдена → обратно в `pending` (повтор безопасен)."""
+        with self.db.connect() as conn:
+            if found:
+                cur = conn.execute(
+                    """
+                    UPDATE csat_surveys
+                       SET delivery_state = 'sent', message_id = ?, sent_at_utc = ?, expires_at_utc = ?,
+                           delivery_lease_until = NULL, last_error = NULL
+                     WHERE id = ? AND delivery_attempt_id = ? AND delivery_state = 'unknown'
+                    """,
+                    (message_id, sent_at, expires_at, survey_id, attempt_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE csat_surveys
+                       SET delivery_state = 'pending', next_attempt_at_utc = ?, sent_at_utc = NULL,
+                           expires_at_utc = NULL, delivery_lease_until = NULL,
+                           last_error = 'карточки в треде нет — отправка повторится'
+                     WHERE id = ? AND delivery_attempt_id = ? AND delivery_state = 'unknown'
+                       AND vote_state = 'awaiting'
+                    """,
+                    (now, survey_id, attempt_id),
+                )
+            if cur.rowcount:
+                self._event(conn, survey_id, "reconciled", now=now,
+                            details={"found": found, "message_id": message_id})
+            return cur.rowcount > 0
+
+    def release_reconcile(self, survey_id: int, attempt_id: str, *, error: str, next_at: str) -> None:
+        """Сверка не удалась (сеть) — попробуем позже, исход остаётся неизвестным."""
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE csat_surveys SET delivery_lease_until = NULL, next_attempt_at_utc = ?, last_error = ? "
+                "WHERE id = ? AND delivery_attempt_id = ? AND delivery_state = 'unknown'",
+                (next_at, error[:500], survey_id, attempt_id),
+            )
 
     def retry_delivery(self, survey_id: int, *, actor: int, now: str) -> bool:
         """Ручной повтор неудачной отправки — того же опроса, не нового."""
@@ -456,6 +624,31 @@ class CsatRepository:
                 )
             self._event(conn, survey_id, "archive_failed", now=now,
                         details={"error": error[:500], "retry": retry_at is not None})
+
+    def retry_archive(self, survey_id: int, *, actor: int, now: str) -> str:
+        """Ручной повтор архивирования треда после исчерпания попыток.
+
+        'queued' — поставлен снова; 'already' — уже в очереди (повтор ничего
+        не меняет); 'not_allowed' — не Discord, тред уже архивирован или
+        пропал. Оценки, опросы и KPI не трогаются."""
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT platform, thread_state FROM csat_surveys WHERE id = ?", (survey_id,)
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if row["platform"] != "discord" or row["thread_state"] not in ("failed", "archive_due"):
+                return "not_allowed"
+            if row["thread_state"] == "archive_due":
+                return "already"
+            conn.execute(
+                "UPDATE csat_surveys SET thread_state = 'archive_due', archive_due_at_utc = ?, "
+                "archive_attempts = 0, archive_lease_until = NULL WHERE id = ? AND thread_state = 'failed'",
+                (now, survey_id),
+            )
+            self._event(conn, survey_id, "archive_retry", now=now, actor=actor)
+            return "queued"
 
     # ------------------------------------------------------------- ratings
     def ratings(self, cm_ids: list[int] | None = None) -> dict[int, dict]:

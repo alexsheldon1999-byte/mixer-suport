@@ -8,155 +8,19 @@ from __future__ import annotations
 import json
 import threading
 import urllib.error
-from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.models import InboundMessage, OutboundResult
 from app.services.csat import (
     ALREADY_VOTED, COMMENT_THANKS, EXPIRED, NOT_FOUND, NOT_YOURS, ThreadGone, summarize, vote_id,
 )
 from tests.conftest import SUPERUSER, SUPERUSER_PASSWORD, login, seed_ticket
 
 
-# ---------------------------------------------------------------- fakes
-class FakeTelegram:
-    platform = "telegram"
-
-    def __init__(self):
-        self.sent, self.surveys, self.edits, self.prompts = [], [], [], []
-        self.answers, self.closed = [], []
-        self.fail: Exception | None = None
-        self._n = 100
-
-    def _id(self):
-        self._n += 1
-        return str(self._n)
-
-    def send(self, ref, text, attachments=None):
-        self.sent.append((ref, text))
-        return OutboundResult(self._id())
-
-    def send_media(self, ref, data, filename, mime, caption=None):
-        return OutboundResult(self._id())
-
-    def close_conversation(self, ref):
-        self.closed.append(ref)
-
-    def send_survey(self, ref, text, token):
-        if self.fail is not None:
-            raise self.fail
-        mid = self._id()
-        self.surveys.append({"ref": ref, "text": text, "token": token, "message_id": mid})
-        return OutboundResult(mid)
-
-    def edit_survey(self, ref, message_id, text, skip_token):
-        self.edits.append((message_id, text, skip_token))
-
-    def send_comment_prompt(self, ref, text, force_reply):
-        mid = self._id()
-        self.prompts.append({"message_id": mid, "force_reply": force_reply})
-        return OutboundResult(mid)
-
-    def answer_callback(self, callback_id, text=None):
-        self.answers.append((callback_id, text))
-
-
-class FakeDiscord:
-    platform = "discord"
-
-    def __init__(self):
-        self.sent, self.surveys, self.archived, self.closed = [], [], [], []
-        self.archive_error: Exception | None = None
-
-    def send(self, ref, text, attachments=None):
-        self.sent.append((ref, text))
-        return OutboundResult("d-out")
-
-    def close_conversation(self, ref):
-        self.closed.append(ref)
-
-    def send_survey(self, ref, text, token):
-        self.surveys.append({"ref": ref, "text": text, "token": token})
-        return OutboundResult(f"d-{len(self.surveys)}")
-
-    def archive_thread(self, ref):
-        if self.archive_error is not None:
-            raise self.archive_error
-        self.archived.append(ref["channel_id"])
-
-
-class Clock:
-    def __init__(self):
-        self.now = datetime.now(timezone.utc)
-
-    def __call__(self):
-        return self.now
-
-    def advance(self, **kwargs):
-        self.now += timedelta(**kwargs)
-
-
-@pytest.fixture()
-def env(client):
-    """Включённые оценки, поддельные каналы, управляемые часы, менеджер на смене."""
-    adapters = client.app.state.service.adapters
-    tg, dc = FakeTelegram(), FakeDiscord()
-    for key in [k for k in adapters if k.startswith("telegram")] + ["telegram", "telegram:mixer_cup"]:
-        adapters[key] = tg
-    adapters["discord:mixer_cup"] = dc
-    adapters["discord:super_mixer"] = dc
-    csat = client.app.state.csat
-    clock = Clock()
-    csat.clock = clock
-    client.app.state.settings.set("csat_enabled", True)
-
-    cm = _make_cm(client, "cm_one", "Первый")
-    login(client, "cm_one", "cm-password-1")
-    return {"client": client, "tg": tg, "dc": dc, "csat": csat, "clock": clock, "cm": cm}
-
-
-def _make_cm(client, username, name):
-    login(client, SUPERUSER, SUPERUSER_PASSWORD)
-    cm = client.post("/api/cms", json={"username": username, "password": "cm-password-1",
-                                        "display_name": name}).json()
-    client.post("/api/auth/logout")
-    return cm
-
-
-def _discord_ticket(client, user_id="77", thread=9001, tournament="mixer_cup", msg="m1"):
-    return client.app.state.service.ingest_inbound(InboundMessage(
-        platform="discord", external_user_id=user_id, display_name="D",
-        conversation_ref={"channel_id": thread}, text="помогите", external_message_id=msg,
-        tournament=tournament, source="discord",
-    ))
-
-
-def _close(client, ticket_id):
-    return client.post(f"/api/tickets/{ticket_id}/close")
-
-
-def _survey(env, ticket_id):
-    rows = env["csat"].repo.for_ticket(ticket_id)
-    assert len(rows) == 1
-    return rows[0]
-
-
-def _sent_survey(env, ticket):
-    assert _close(env["client"], ticket.id).status_code == 200
-    env["csat"].run_once()
-    return _survey(env, ticket.id)
-
-
-def _press(env, survey, score, *, user=42, chat=555, cb="cb1", tournament="super_mixer"):
-    callback = {"id": cb, "from": {"id": user}, "data": vote_id(survey["token"], score),
-                "message": {"message_id": int(survey["message_id"]), "chat": {"id": chat}}}
-    return env["csat"].handle_telegram_callback(tournament, callback)
-
-
-def _responses(env):
-    with env["client"].app.state.db.connect() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM csat_responses ORDER BY id")]
+from tests.csat_support import (  # noqa: F401 - env — фикстура
+    close as _close, discord_ticket as _discord_ticket, env, make_cm as _make_cm, press as _press,
+    responses as _responses, sent_survey as _sent_survey, survey_of as _survey,
+)
 
 
 # ------------------------------------------------------------- closing
@@ -609,26 +473,20 @@ def test_gateway_buttons_work_without_any_view_in_memory(env):
     calls = []
 
     class Response:
-        def __init__(self):
-            self.done = False
+        async def defer(self):
+            calls.append(("defer",))
 
-        async def edit_message(self, content=None, view=None):
-            calls.append(("edit", content, view))
-            self.done = True
-
-        async def send_message(self, text, ephemeral=False):
-            calls.append(("send", text, ephemeral))
-            self.done = True
-
-        def is_done(self):
-            return self.done
+    async def edit_original_response(content=None, view=None):
+        calls.append(("edit", content, view))
 
     interaction = types.SimpleNamespace(
         data={"custom_id": vote_id(survey["token"], 5)}, user=types.SimpleNamespace(id=77),
-        channel_id=9001, id=4242, response=Response(),
+        channel_id=9001, id=4242, response=Response(), edit_original_response=edit_original_response,
     )
     assert asyncio.run(handle_csat_interaction(env["csat"], interaction, "mixer_cup")) is True
-    assert calls[0][0] == "edit" and calls[0][2] is None
+    # Сначала подтверждение Discord, потом запись и правка карточки, потом архив.
+    assert calls[0] == ("defer",)
+    assert calls[1][0] == "edit" and calls[1][2] is None
     assert env["dc"].archived == [9001]
 
     foreign = types.SimpleNamespace(data={"custom_id": "create_ticket"})

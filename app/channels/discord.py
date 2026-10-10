@@ -18,6 +18,9 @@ _API = "https://discord.com/api/v10"
 # Сколько ждать одной попытки соединения через прокси. Меньше общего таймаута
 # запроса: иначе первая же неудача съест весь бюджет и на повтор не останется.
 _CONNECT_TIMEOUT = 8
+# Автоархив тредов обращений — неделя (максимум Discord). Опрос оценки
+# короче, и Discord не должен закрыть тред раньше нашего расписания.
+THREAD_AUTO_ARCHIVE = 10080
 
 
 def socks_opener(proxy: str):
@@ -159,6 +162,61 @@ class DiscordClient:
         with self._open(req, timeout=10):
             pass
 
+    def _get(self, path: str):
+        req = urllib.request.Request(f"{_API}{path}", headers=self._headers, method="GET")
+        with self._open(req, timeout=15) as resp:
+            return json.loads(resp.read())
+
+    def prepare_thread(self, thread_id: int) -> None:
+        """Подготовить тред к карточке оценки.
+
+        Долгое обращение могло пережить встроенный автоархив: тогда тред
+        возвращаем из архива, иначе игрок карточку не увидит. Заодно ставим
+        автоархив на неделю, чтобы Discord не закрыл тред посреди опроса —
+        срок опроса считает наш сервер, а не Discord.
+
+        Тред удалён — ThreadGone. Не вышло вернуть из архива (нет прав) —
+        исключение наверх: отправлять опрос в недоступный тред нельзя."""
+        from app.services.csat import ThreadGone
+
+        try:
+            channel = self._get(f"/channels/{thread_id}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404 or _discord_error_code(exc) == 10003:
+                raise ThreadGone(str(exc)) from exc
+            raise
+        meta = channel.get("thread_metadata") or {}
+        if meta.get("archived"):
+            self._patch_channel(thread_id, {"archived": False, "auto_archive_duration": THREAD_AUTO_ARCHIVE})
+        elif int(meta.get("auto_archive_duration") or 0) < THREAD_AUTO_ARCHIVE:
+            try:
+                self._patch_channel(thread_id, {"auto_archive_duration": THREAD_AUTO_ARCHIVE})
+            except urllib.error.HTTPError as exc:
+                # Не критично: опрос короче суточного автоархива, а сам тред открыт.
+                logger.info("thread auto-archive not extended", extra={"_thread": thread_id, "_error": str(exc)})
+
+    def find_survey_message(self, thread_id: int, token: str) -> tuple[str, str] | None:
+        """Карточка опроса в треде: (id, время) или None, если её точно нет.
+
+        Ищем по custom_id кнопок среди последних сообщений треда — после
+        закрытия обращения их там единицы. Ошибка чтения — исключение наверх:
+        «не смогли проверить» не равно «карточки нет»."""
+        from app.services.csat import ThreadGone
+
+        prefix = f"csat:{token}:"
+        try:
+            messages = self._get(f"/channels/{thread_id}/messages?limit=100")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404 or _discord_error_code(exc) == 10003:
+                raise ThreadGone(str(exc)) from exc
+            raise
+        for message in messages:
+            for row in message.get("components") or []:
+                for component in row.get("components") or []:
+                    if str(component.get("custom_id") or "").startswith(prefix):
+                        return str(message["id"]), str(message.get("timestamp") or "")
+        return None
+
     def archive_thread(self, thread_id: int) -> None:
         """Архивировать и заблокировать тред. Идемпотентно.
 
@@ -296,6 +354,10 @@ class DiscordAdapter:
         по префиксу custom_id, поэтому они живут и после его перезапуска."""
         from app.services.csat import vote_id
 
+        thread_id = int(conversation_ref["channel_id"])
+        # До отправки: тред мог уйти в автоархив за время долгого обращения.
+        # Эти запросы ничего не публикуют, их сбой безопасно повторить.
+        self.client.prepare_thread(thread_id)
         components = [{
             "type": 1,
             "components": [
@@ -303,9 +365,10 @@ class DiscordAdapter:
                 for score in range(1, 6)
             ],
         }]
-        return self.client.create_message_with_components(
-            int(conversation_ref["channel_id"]), text, components
-        )
+        return self.client.create_message_with_components(thread_id, text, components)
+
+    def find_survey_message(self, conversation_ref: dict[str, Any], token: str) -> tuple[str, str] | None:
+        return self.client.find_survey_message(int(conversation_ref["channel_id"]), token)
 
     def archive_thread(self, conversation_ref: dict[str, Any]) -> None:
         self.client.archive_thread(int(conversation_ref["channel_id"]))

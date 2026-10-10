@@ -21,11 +21,16 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.channels.discord import DiscordAdapter, DiscordClient, parse_message, socks_opener
+from app.channels.discord import (
+    THREAD_AUTO_ARCHIVE, DiscordAdapter, DiscordClient, parse_message, socks_opener,
+)
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.services.ai.factory import build_worker
-from app.services.csat import COMMENT_LABEL, SKIP_LABEL, CsatService, comment_id, modal_id, skip_id
+from app.services.csat import (
+    COMMENT_LABEL, DEFAULTS, SETTING_COMMENT_MAX, SKIP_LABEL, CsatService, comment_id, modal_id,
+    parse_custom_id, skip_id,
+)
 from app.services.sheets import build_sheets_service
 from app.storage.csat import CsatRepository
 from app.storage.settings import SettingsRepository
@@ -50,6 +55,9 @@ _USER_AGENT = "DiscordBot (https://mixer-cup.gg, 1.0)"
 # отвечать, а по виду это будет незаметно.
 BUTTON_ID = "create_ticket"
 BUTTON_LABEL = "Создать тикет"
+CLOSED_THREAD_NOTICE = (
+    "Это обращение уже закрыто. С новым вопросом нажмите «Создать тикет» в канале поддержки."
+)
 
 
 async def ensure_member(thread, user) -> bool:
@@ -228,32 +236,47 @@ async def handle_csat_interaction(csat, interaction, tournament: str) -> bool:
     кнопки опроса, отправленного вчера, обязаны работать и после перезапуска.
     Свой ли это опрос, решает CsatService по токену и автору события — данным
     из custom_id о человеке не доверяем.
+
+    Discord ждёт подтверждения 3 секунды, а SQLite под нагрузкой может
+    держать блокировку дольше. Поэтому сначала подтверждаем (defer), потом
+    пишем в базу, потом правим карточку. Исключение — кнопка комментария:
+    окно (modal) открывается только первым ответом на событие, отложить его
+    нельзя, поэтому оно открывается сразу, а все проверки — при отправке окна.
     """
     import discord
 
     data = getattr(interaction, "data", None) or {}
     custom_id = data.get("custom_id")
-    if csat is None or not isinstance(custom_id, str) or not custom_id.startswith("csat"):
+    parsed = parse_custom_id(custom_id) if csat is not None and isinstance(custom_id, str) else None
+    if parsed is None:
         return False
-    text = _modal_text(data.get("components")) if custom_id.startswith("csatm:") else None
+    kind, token, _score = parsed
+
+    if kind == "comment":
+        try:
+            limit = await asyncio.wait_for(asyncio.to_thread(csat.comment_limit), timeout=1.0)
+        except Exception:
+            limit = DEFAULTS[SETTING_COMMENT_MAX]  # сервер всё равно проверит длину
+        modal = discord.ui.Modal(title="Комментарий к оценке", custom_id=modal_id(token))
+        modal.add_item(discord.ui.TextInput(
+            label="Что не понравилось в обслуживании?", custom_id="comment",
+            style=discord.TextStyle.paragraph, required=True, max_length=limit,
+        ))
+        await interaction.response.send_modal(modal)
+        return True
+
+    # Подтверждение без видимого ответа: дальше правим исходную карточку.
+    await interaction.response.defer()
+    text = _modal_text(data.get("components")) if kind == "modal" else None
     reply = await asyncio.to_thread(
         csat.discord_action, tournament, custom_id, str(interaction.user.id),
         str(interaction.channel_id), str(interaction.id), text,
     )
     if reply is None:
-        return False
-
-    if reply.kind == "modal":
-        modal = discord.ui.Modal(title="Комментарий к оценке", custom_id=modal_id(reply.token))
-        modal.add_item(discord.ui.TextInput(
-            label="Что не понравилось в обслуживании?", custom_id="comment",
-            style=discord.TextStyle.paragraph, required=True, max_length=reply.max_length,
-        ))
-        await interaction.response.send_modal(modal)
         return True
 
     if reply.kind == "notice":
-        await interaction.response.send_message(reply.text, ephemeral=True)
+        await interaction.followup.send(reply.text, ephemeral=True)
         return True
 
     view = None
@@ -264,16 +287,18 @@ async def handle_csat_interaction(csat, interaction, tournament: str) -> bool:
         view.add_item(discord.ui.Button(label=SKIP_LABEL, style=discord.ButtonStyle.secondary,
                                         custom_id=skip_id(reply.token)))
     try:
-        await interaction.response.edit_message(content=reply.text, view=view)
-    except Exception as exc:  # окно комментария без исходного сообщения
-        logger.info("csat edit fallback", extra={"_error": str(exc)})
-        if not interaction.response.is_done():
-            await interaction.response.send_message(reply.text, ephemeral=True)
+        await interaction.edit_original_response(content=reply.text, view=view)
+    except Exception as exc:
+        # Оценка уже сохранена — сбой правки карточки её не отменяет.
+        logger.info("csat card edit failed", extra={"_error": str(exc), "_survey": reply.survey_id})
+        try:
+            await interaction.followup.send(reply.text, ephemeral=True)
+        except Exception:
+            pass
 
     if reply.kind == "final" and reply.survey_id is not None:
-        # Ответ человеку уже ушёл (окно взаимодействия — 3 секунды), теперь
-        # можно закрыть тред. Не выйдет — задание лежит в базе, и фоновый
-        # цикл web-процесса повторит его.
+        # Сначала человек видит подтверждение, потом тред закрывается. Не
+        # выйдет — задание лежит в базе, и фоновый цикл web-процесса повторит.
         await asyncio.to_thread(csat.archive_now, reply.survey_id)
     return True
 
@@ -343,11 +368,15 @@ def _build_bot(service: TicketService, ticket_channel_id: int, media_store: Medi
             name = f"Тикет · {interaction.user.display_name}"[:100]
             try:
                 thread = await interaction.channel.create_thread(
-                    name=name, type=discord.ChannelType.private_thread, invitable=False
+                    name=name, type=discord.ChannelType.private_thread, invitable=False,
+                    # Неделя: долгое обращение не должно уйти в архив
+                    # раньше, чем менеджер его закроет и пришлёт опрос.
+                    auto_archive_duration=THREAD_AUTO_ARCHIVE,
                 )
             except discord.HTTPException:  # no private-thread permission → public
                 thread = await interaction.channel.create_thread(
-                    name=name, type=discord.ChannelType.public_thread
+                    name=name, type=discord.ChannelType.public_thread,
+                    auto_archive_duration=THREAD_AUTO_ARCHIVE,
                 )
             if not await ensure_member(thread, interaction.user):
                 # Ветку, в которую не удалось добавить автора, оставлять нельзя:
@@ -375,6 +404,8 @@ def _build_bot(service: TicketService, ticket_channel_id: int, media_store: Medi
             await interaction.followup.send(f"Тикет создан: {thread.mention}", ephemeral=True)
 
     csat = getattr(service, "csat", None)
+    thread_closed = getattr(service, "discord_thread_closed", None)
+    notified_threads: set[int] = set()
 
     class TicketBot(discord.Client):
         async def setup_hook(self) -> None:
@@ -395,11 +426,21 @@ def _build_bot(service: TicketService, ticket_channel_id: int, media_store: Medi
             parent_id = getattr(message.channel, "parent_id", None)
             if parent_id != ticket_channel_id:
                 return
-            # Обращение в этом треде уже закрыто, идёт опрос оценки. Сообщение
-            # игрока здесь не новый тикет, не повод будить ИИ и не комментарий
-            # к оценке — комментарий принимается только через окно опроса.
-            if csat is not None and await asyncio.to_thread(csat.blocks_thread, tournament, message.channel.id):
+            # Обращение в этом треде уже закрыто — идёт опрос, тред в архиве
+            # или его вручную вернули. Сообщение игрока здесь не новый тикет,
+            # не повод будить ИИ и не комментарий к оценке (комментарий — только
+            # через окно опроса). Новое обращение — кнопкой «Создать тикет».
+            if thread_closed is not None and await asyncio.to_thread(
+                thread_closed, tournament, message.channel.id
+            ):
                 logger.info("message in closed thread ignored", extra={"_thread": message.channel.id})
+                if message.channel.id not in notified_threads:
+                    # Один раз на тред за жизнь процесса: подсказать, а не спамить.
+                    notified_threads.add(message.channel.id)
+                    try:
+                        await message.channel.send(CLOSED_THREAD_NOTICE)
+                    except Exception as exc:
+                        logger.info("closed thread notice failed", extra={"_error": str(exc)})
                 return
             inbound = parse_message(_raw_from_message(message), tournament)
             if inbound is None:

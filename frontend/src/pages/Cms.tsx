@@ -5,7 +5,7 @@ import { Link } from "react-router-dom";
 import { toast } from "sonner";
 
 import { CmSettingsDialog } from "@/components/CmSettingsDialog";
-import { CsatSettingsCard, RatingInline } from "@/components/CsatRating";
+import { CsatSettingsCard, RATING_REFRESH, RatingInline } from "@/components/CsatRating";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -189,7 +189,7 @@ function ShiftSlotsCard() {
 
 export default function Cms() {
   const qc = useQueryClient();
-  const { data, isLoading } = useQuery({ queryKey: ["cms"], queryFn: listCms });
+  const { data, isLoading } = useQuery({ queryKey: ["cms"], queryFn: listCms, ...RATING_REFRESH });
 
   const toggle = useMutation({
     mutationFn: ({ id, is_active }: { id: number; is_active: boolean }) => updateCm(id, { is_active }),

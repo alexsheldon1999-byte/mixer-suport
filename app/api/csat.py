@@ -225,3 +225,22 @@ def retry_survey(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail="Повторить можно только неудавшуюся отправку без оценки.")
     return {"survey": csat.repo.get(survey_id)}
+
+
+@router.post("/surveys/{survey_id}/retry-archive")
+def retry_archive(
+    survey_id: int,
+    su: User = Depends(require_superuser),
+    csat: CsatService = Depends(get_csat),
+) -> dict:
+    """Снова поставить архивирование треда Discord после исчерпания попыток.
+
+    Идемпотентно: если задание уже в очереди, второе не появится. Опрос,
+    оценка и KPI не меняются."""
+    outcome = csat.repo.retry_archive(survey_id, actor=su.id, now=utc_now_iso())
+    if outcome == "not_found":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="опрос не найден")
+    if outcome == "not_allowed":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Повторить можно только неудавшееся архивирование треда Discord.")
+    return {"survey": csat.repo.get(survey_id), "queued": outcome == "queued"}

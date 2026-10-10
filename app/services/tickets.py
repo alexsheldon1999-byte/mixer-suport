@@ -684,7 +684,52 @@ class TicketService:
         if ticket.status in ("closed", DISCARDED):
             raise TicketClosedError("обращение закрыто — ответить в него нельзя")
 
-    def reply(self, ticket_id: int, cm_id: int, text: str) -> Ticket | None:
+    def _begin_send(self, ticket_id: int, cm_id: int, op: int | None) -> int:
+        """Резервирование отправки (см. TicketRepository.begin_send). Скрипт
+        передаёт своё — одно на все его сообщения, чтобы закрытие не вклинилось
+        между ними."""
+        if op is not None:
+            return op
+        reserved = self.tickets.begin_send(ticket_id, cm_id)
+        if reserved is None:
+            raise TicketClosedError("обращение закрыто — ответить в него нельзя")
+        return reserved
+
+    def _deliver(self, ticket_id: int, cm_id: int, op: int | None, send, *, text, attachments=None,
+                 before_finish=None) -> Ticket | None:
+        """Протокол ответа: резерв → отправка без транзакции → одна транзакция
+        с сообщением, взятием, первой реакцией и статусом.
+
+        Пока резерв активен, тикет не закрыть. Если резерв погасили (процесс
+        перезапускали, срок вышел), итог отправки статус уже не тронет — так
+        закрытое обращение не может вернуться в работу."""
+        own = op is None
+        op = self._begin_send(ticket_id, cm_id, op)
+        ticket = self.tickets.get_by_id(ticket_id)
+        try:
+            adapter = self._adapter_for(ticket)
+            result = self._send_guarded(
+                lambda: send(adapter, ticket),
+                {"_ticket_id": ticket.id, "_platform": ticket.platform},
+            )
+        except Exception:
+            if own:
+                self.tickets.end_send(op, "failed")
+            raise
+        if before_finish is not None:
+            attachments = before_finish()
+        applied = self.tickets.finish_send(
+            op, ticket_id, cm_id, text=text, attachments=attachments,
+            external_message_id=result.external_message_id, release=own,
+        )
+        if not applied:
+            logger.warning("reply landed after its reservation ended",
+                           extra={"_ticket_id": ticket_id, "_op": op})
+        ticket = self.tickets.get_by_id(ticket_id)
+        self._sheets_sync(ticket)
+        return ticket
+
+    def reply(self, ticket_id: int, cm_id: int, text: str, *, _op: int | None = None) -> Ticket | None:
         ticket = self.tickets.get_by_id(ticket_id)
         if ticket is None:
             return None
@@ -693,32 +738,14 @@ class TicketService:
         # The composer sends rich HTML — normalise to Telegram-safe HTML so the
         # send never 400s and the stored/rendered text is XSS-free.
         text = sanitize_telegram_html(text)
-        adapter = self._adapter_for(ticket)
-        result = self._send_guarded(
-            lambda: adapter.send(ticket.conversation_ref, text),
-            {"_ticket_id": ticket.id, "_platform": ticket.platform},
+        return self._deliver(
+            ticket_id, cm_id, _op,
+            lambda adapter, t: adapter.send(t.conversation_ref, text), text=text,
         )
-
-        if ticket.assigned_cm_id is None:
-            self.tickets.claim(ticket_id, cm_id)
-        if ticket.first_response_at_utc is None:
-            self.tickets.mark_first_response(ticket_id, cm_id)
-
-        self.tickets.add_message(
-            ticket_id,
-            direction="out",
-            author_type="cm",
-            author_cm_id=cm_id,
-            text=text,
-            external_message_id=result.external_message_id,
-        )
-        self._finalize_reply(ticket, cm_id)
-        ticket = self.tickets.get_by_id(ticket_id)
-        self._sheets_sync(ticket)
-        return ticket
 
     def reply_media(
-        self, ticket_id: int, cm_id: int, content: bytes, filename: str, mime: str, caption: str | None = None
+        self, ticket_id: int, cm_id: int, content: bytes, filename: str, mime: str,
+        caption: str | None = None, *, _op: int | None = None,
     ) -> Ticket | None:
         ticket = self.tickets.get_by_id(ticket_id)
         if ticket is None:
@@ -726,57 +753,67 @@ class TicketService:
         self._ensure_open(ticket)
 
         caption = sanitize_telegram_html(caption) or None
-        adapter = self._adapter_for(ticket)
-        result = self._send_guarded(
-            lambda: adapter.send_media(ticket.conversation_ref, content, filename, mime, caption),
-            {"_ticket_id": ticket.id, "_platform": ticket.platform},
-        )
 
-        media_id = secrets.token_urlsafe(12)
-        ext = Path(filename).suffix or (mimetypes.guess_extension(mime) or "")
-        if self.media_store is not None:
-            self.media_store.save(media_id, ext, content)
-        attachment = {"type": _attachment_type(mime), "media_id": media_id, "file_name": filename, "mime_type": mime}
+        def stored() -> list[dict]:
+            media_id = secrets.token_urlsafe(12)
+            ext = Path(filename).suffix or (mimetypes.guess_extension(mime) or "")
+            if self.media_store is not None:
+                self.media_store.save(media_id, ext, content)
+            return [{"type": _attachment_type(mime), "media_id": media_id,
+                     "file_name": filename, "mime_type": mime}]
 
-        self.tickets.add_message(
-            ticket_id,
-            direction="out",
-            author_type="cm",
-            author_cm_id=cm_id,
-            text=caption,
-            attachments=[attachment],
-            external_message_id=result.external_message_id,
+        return self._deliver(
+            ticket_id, cm_id, _op,
+            lambda adapter, t: adapter.send_media(t.conversation_ref, content, filename, mime, caption),
+            text=caption, before_finish=stored,
         )
-        self._finalize_reply(ticket, cm_id)
-        ticket = self.tickets.get_by_id(ticket_id)
-        self._sheets_sync(ticket)
-        return ticket
 
     def reply_script(
         self, ticket_id: int, cm_id: int, content: str, image: tuple[bytes, str, str] | None = None
     ) -> Ticket | None:
         """Send a script as consecutive messages: text-before → photo → text-after.
-        In Telegram these stack together and look like an inline image."""
+        In Telegram these stack together and look like an inline image.
+
+        Весь скрипт идёт под одним резервом: закрытие не может вклиниться между
+        его частями и оставить игроку половину ответа после «закрыто»."""
         ticket = self.tickets.get_by_id(ticket_id)
         if ticket is None:
             return None
         self._ensure_open(ticket)
+        op = self._begin_send(ticket_id, cm_id, None)
         marker = SCRIPT_IMAGE_MARKER
-        if image and marker in content:
-            before, after = content.split(marker, 1)
-            after = after.replace(marker, "")
-            if before.strip():
-                self.reply(ticket_id, cm_id, before)
-            self.reply_media(ticket_id, cm_id, image[0], image[1], image[2])
-            if after.strip():
-                self.reply(ticket_id, cm_id, after)
-        else:
-            text = content.replace(marker, "").strip()
-            if text:
-                self.reply(ticket_id, cm_id, text)
-            if image:
-                self.reply_media(ticket_id, cm_id, image[0], image[1], image[2])
+        try:
+            if image and marker in content:
+                before, after = content.split(marker, 1)
+                after = after.replace(marker, "")
+                if before.strip():
+                    self.reply(ticket_id, cm_id, before, _op=op)
+                self.reply_media(ticket_id, cm_id, image[0], image[1], image[2], _op=op)
+                if after.strip():
+                    self.reply(ticket_id, cm_id, after, _op=op)
+            else:
+                text = content.replace(marker, "").strip()
+                if text:
+                    self.reply(ticket_id, cm_id, text, _op=op)
+                if image:
+                    self.reply_media(ticket_id, cm_id, image[0], image[1], image[2], _op=op)
+        except Exception:
+            self.tickets.end_send(op, "failed")
+            raise
+        self.tickets.end_send(op)
         return self.tickets.get_by_id(ticket_id)
+
+    def discord_thread_closed(self, tournament: str, thread_id) -> bool:
+        """Тред Discord закрытого обращения: новые сообщения в нём — не тикет.
+
+        Новые обращения в Discord всегда получают свой тред (кнопка «Создать
+        тикет»), поэтому сообщение в треде закрытого — не новый разговор.
+        Проверяем и опросы оценки: они переживают удаление старых тикетов."""
+        if self.tickets.discord_thread_closed(tournament, str(thread_id)):
+            return True
+        csat = self.csat
+        return csat is not None and csat.repo.any_thread_survey("discord", tournament, str(thread_id)) \
+            and self.tickets.discord_thread_has_no_open(tournament, str(thread_id))
 
     def _adapter_for(self, ticket: Ticket) -> ChannelAdapter:
         adapter = self._resolve_adapter(ticket.platform, ticket.tournament)
@@ -785,17 +822,6 @@ class TicketService:
                 f"канал «{ticket.platform}» ({ticket.tournament}) не настроен в этом процессе — проверьте токен в окружении"
             )
         return adapter
-
-    def _finalize_reply(self, ticket: Ticket, cm_id: int) -> None:
-        if ticket.assigned_cm_id is None:
-            self.tickets.claim(ticket.id, cm_id)
-        if ticket.first_response_at_utc is None:
-            self.tickets.mark_first_response(ticket.id, cm_id)
-        self.tickets.set_status(ticket.id, "in_progress")
-        # Менеджер сходил — ожидание кончилось. Фоновая проверка пересчитала бы
-        # это сама, но только через минуту, и значок «ждёт ответа» всё это время
-        # горел бы по уже отвеченному обращению.
-        self.tickets.set_waiting(ticket.id, None, None)
 
     def close(self, ticket_id: int, cm_id: int, category: str | None = None) -> Ticket | None:
         """Закрыть обращение (см. TicketRepository.close — проверки там).
