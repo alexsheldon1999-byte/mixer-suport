@@ -1,67 +1,87 @@
 /** @type {import('tailwindcss').Config} */
 export default {
+  darkMode: ["class"],
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
+    container: {
+      center: true,
+      padding: "2rem",
+      screens: { "2xl": "1400px" },
+    },
     extend: {
       colors: {
-        // grounds & surfaces — cool blue-green bias, real elevation steps
-        bg: "#0b0e11",
-        surface: "#12181d",
-        "surface-2": "#18212a",
-        "surface-3": "#1d2833",
-        line: "#263039",
-        "line-soft": "#1b232b",
-        // text
-        ink: "#e8eef0",
-        muted: "#8195a2",
-        faint: "#5a6b78",
-        // brand (kept from original identity, used sparingly)
-        brand: {
-          DEFAULT: "#2dead4",
-          strong: "#21d3bd",
-          ink: "#052622",
+        border: "oklch(var(--border) / <alpha-value>)",
+        input: "oklch(var(--input) / <alpha-value>)",
+        ring: "oklch(var(--ring) / <alpha-value>)",
+        background: "oklch(var(--background) / <alpha-value>)",
+        foreground: "oklch(var(--foreground) / <alpha-value>)",
+        primary: {
+          DEFAULT: "oklch(var(--primary) / <alpha-value>)",
+          foreground: "oklch(var(--primary-foreground) / <alpha-value>)",
         },
-        // semantic — distinct from brand so green isn't the lone accent
-        amber: "#fbbf24",
-        azure: "#60a5fa",
-        coral: "#fb7185",
-        success: "#4ade80",
-      },
-      fontFamily: {
-        sans: ['"Geist Variable"', '"Segoe UI"', "system-ui", "sans-serif"],
-        mono: ['"Geist Mono Variable"', "ui-monospace", "monospace"],
-      },
-      fontSize: {
-        "2xs": ["11px", { lineHeight: "1.3", letterSpacing: "0.04em" }],
+        secondary: {
+          DEFAULT: "oklch(var(--secondary) / <alpha-value>)",
+          foreground: "oklch(var(--secondary-foreground) / <alpha-value>)",
+        },
+        destructive: {
+          DEFAULT: "oklch(var(--destructive) / <alpha-value>)",
+          foreground: "oklch(var(--destructive-foreground) / <alpha-value>)",
+        },
+        muted: {
+          DEFAULT: "oklch(var(--muted) / <alpha-value>)",
+          foreground: "oklch(var(--muted-foreground) / <alpha-value>)",
+        },
+        accent: {
+          DEFAULT: "oklch(var(--accent) / <alpha-value>)",
+          foreground: "oklch(var(--accent-foreground) / <alpha-value>)",
+        },
+        popover: {
+          DEFAULT: "oklch(var(--popover) / <alpha-value>)",
+          foreground: "oklch(var(--popover-foreground) / <alpha-value>)",
+        },
+        card: {
+          DEFAULT: "oklch(var(--card) / <alpha-value>)",
+          foreground: "oklch(var(--card-foreground) / <alpha-value>)",
+        },
+        success: {
+          DEFAULT: "oklch(var(--success) / <alpha-value>)",
+          foreground: "oklch(var(--success-foreground) / <alpha-value>)",
+        },
+        warning: {
+          DEFAULT: "oklch(var(--warning) / <alpha-value>)",
+          foreground: "oklch(var(--warning-foreground) / <alpha-value>)",
+        },
       },
       borderRadius: {
-        panel: "14px",
-        card: "12px",
-        ctl: "9px",
+        lg: "var(--radius)",
+        md: "calc(var(--radius) - 2px)",
+        sm: "calc(var(--radius) - 4px)",
       },
-      boxShadow: {
-        card: "0 1px 0 0 rgba(255,255,255,.03) inset, 0 18px 50px -28px rgba(0,0,0,.7)",
-        pop: "0 24px 70px -20px rgba(0,0,0,.8), 0 0 0 1px rgba(255,255,255,.04)",
-        "glow-brand": "0 0 0 1px rgba(45,234,212,.35), 0 10px 40px -12px rgba(45,234,212,.4)",
+      fontFamily: {
+        sans: ['"Geist Variable"', "system-ui", "sans-serif"],
+        serif: ["Georgia", "ui-serif", "serif"],
+        mono: ['"Geist Mono Variable"', "ui-monospace", "monospace"],
       },
       keyframes: {
+        "accordion-down": {
+          from: { height: "0" },
+          to: { height: "var(--radix-accordion-content-height)" },
+        },
+        "accordion-up": {
+          from: { height: "var(--radix-accordion-content-height)" },
+          to: { height: "0" },
+        },
         "fade-up": {
-          from: { opacity: "0", transform: "translateY(8px)" },
+          from: { opacity: "0", transform: "translateY(6px)" },
           to: { opacity: "1", transform: "translateY(0)" },
-        },
-        shimmer: {
-          "100%": { transform: "translateX(100%)" },
-        },
-        aurora: {
-          "0%,100%": { transform: "translate(0,0) scale(1)", opacity: ".5" },
-          "50%": { transform: "translate(3%,-4%) scale(1.08)", opacity: ".8" },
         },
       },
       animation: {
-        "fade-up": "fade-up .4s cubic-bezier(.2,.6,.2,1) both",
-        aurora: "aurora 14s ease-in-out infinite",
+        "accordion-down": "accordion-down 0.2s ease-out",
+        "accordion-up": "accordion-up 0.2s ease-out",
+        "fade-up": "fade-up 0.35s cubic-bezier(0.2,0.6,0.2,1) both",
       },
     },
   },
-  plugins: [],
+  plugins: [require("tailwindcss-animate")],
 };

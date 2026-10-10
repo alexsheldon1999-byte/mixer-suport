@@ -1,0 +1,23 @@
+import puppeteer from "puppeteer-core";
+const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+const browser = await puppeteer.launch({ executablePath: EDGE, headless: "new" });
+const page = await browser.newPage();
+await page.setViewport({ width: 1100, height: 800, deviceScaleFactor: 2 });
+await page.goto("http://127.0.0.1:8010/login", { waitUntil: "networkidle0" });
+await page.type("#username", "anna");
+await page.type("#password", "cm12345678");
+await page.click("button[type=submit]");
+await new Promise((r) => setTimeout(r, 3000));
+await page.goto("http://127.0.0.1:8010/tickets", { waitUntil: "networkidle0" });
+await new Promise((r) => setTimeout(r, 2000));
+const box = await page.evaluate(() => {
+  const el = [...document.querySelectorAll('[role="tab"]')].find((x) => x.textContent.trim().startsWith("Мои"));
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+});
+if (box) await page.mouse.click(box.x, box.y);
+await new Promise((r) => setTimeout(r, 2000));
+await page.screenshot({ path: process.argv[2] });
+console.log("снято");
+await browser.close();

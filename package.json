@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "stream-json": "^3.5.0"
+  }
+}

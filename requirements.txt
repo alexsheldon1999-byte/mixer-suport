@@ -2,9 +2,22 @@ fastapi>=0.115.6,<1.0.0
 uvicorn[standard]>=0.34.0,<1.0.0
 pydantic>=2.12.0,<3.0.0
 pydantic-settings>=2.10.0,<3.0.0
+pytest>=8.3.4,<9.0.0
+httpx[socks]>=0.28.1,<1.0.0
+# Загрузка файлов в тикеты и скрипты (UploadFile/Form). Без него приложение не
+# стартует на чистой установке — локально ставился как побочная зависимость.
+python-multipart>=0.0.20,<1.0.0
+# Web Push: уведомления на заблокированный экран. Шифрование полезной нагрузки
+# и подпись VAPID руками писать нельзя — здесь легко ошибиться незаметно.
+pywebpush>=2.0.0,<3.0.0
+# Discord gateway worker only (lazily imported in app/workers/discord_gateway.py).
+discord.py>=2.4.0,<3.0.0
+# Google Sheets ticket log (only used when GOOGLE_SHEETS_ENABLED=true).
 google-api-python-client>=2.159.0,<3.0.0
 google-auth>=2.37.0,<3.0.0
-tenacity>=9.0.0,<10.0.0
-pytest>=8.3.4,<9.0.0
-httpx>=0.28.1,<1.0.0
-psycopg[binary]>=3.2.3,<4.0.0
+# Обход блокировки Discord у провайдера: и REST, и websocket ходят через
+# локальный SOCKS5. Нужны только когда задан DISCORD_SOCKS_PROXY.
+PySocks>=1.7.1,<2.0.0
+aiohttp-socks>=0.9.0,<1.0.0
+Pillow>=11.0.0,<12.0.0
+qrcode>=8.0,<9.0

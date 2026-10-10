@@ -2,9 +2,197 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Indigo Mono — official theme by serafimcloud (21st.dev).
+   Values are oklch component triplets; Tailwind wraps them as
+   oklch(var(--x) / <alpha-value>) so opacity modifiers keep working. */
 @layer base {
   :root {
-    color-scheme: dark;
+    --background: 0.9851 0 0;
+    --foreground: 0 0 0;
+    --card: 1 0 267.51;
+    --card-foreground: 0.2103 0 267.51;
+    --popover: 1 0 0;
+    --popover-foreground: 0 0 0;
+    --primary: 0.5144 0.1605 267.44;
+    --primary-foreground: 0.97 0.014 254.604;
+    --secondary: 0.94 0 0;
+    --secondary-foreground: 0.25 0 0;
+    --muted: 0.97 0 0;
+    --muted-foreground: 0.44 0 0;
+    --accent: 0.9214 0.0248 257.65;
+    --accent-foreground: 0.2571 0.1161 272.24;
+    --destructive: 0.58 0.22 27;
+    --destructive-foreground: 0.97 0.014 254.604;
+    --success: 0.62 0.14 150;
+    --success-foreground: 0.98 0 0;
+    --warning: 0.72 0.16 75;
+    --warning-foreground: 0.2 0 0;
+    --border: 0.92 0 0;
+    --input: 0.94 0 0;
+    --ring: 0.5144 0.1605 267.44;
+    --chart-1: 0.5144 0.1605 267.44;
+    --radius: 0.5rem;
+  }
+
+  /* Цвет кампании. Атрибут ставит TournamentProvider на <html>, поэтому смена
+     бренда перекрашивает всё, что завязано на --primary, без правок компонентов.
+     Селектор с атрибутом специфичнее .dark, так что одного блока хватает на обе
+     темы — светлую и тёмную.
+
+     Кампания задаёт цвет по умолчанию, турнир может его перебить (правила ниже).
+     Оттенки унаследованы от прежней разбивки, чтобы привычка не ломалась:
+     янтарный был у Winline Super Mixer, бирюзовый — у PARI Mixer Cup.
+
+     Обе краски светлые: белый текст на них даёт контраст 2.0 и 1.6 при норме
+     4.5, поэтому вместе с фоном переключается и цвет текста на нём. */
+  :root[data-campaign="winline"] {
+    --primary: 0.7808 0.1193 72.84;          /* #e6ab5b */
+    --primary-foreground: 0.26 0.05 70;
+    --ring: 0.7808 0.1193 72.84;
+    --chart-1: 0.7808 0.1193 72.84;
+    --accent: 0.945 0.032 73;                /* мягкая подложка значков и наведения */
+    --accent-foreground: 0.34 0.08 70;
+  }
+
+  :root[data-campaign="pari"] {
+    --primary: 0.8337 0.1421 183.51;         /* #29e6d2 */
+    --primary-foreground: 0.26 0.05 190;
+    --ring: 0.8337 0.1421 183.51;
+    --chart-1: 0.8337 0.1421 183.51;
+    --accent: 0.945 0.038 184;
+    --accent-foreground: 0.34 0.08 190;
+  }
+
+  /* В тёмной теме подложка должна оставаться тёмной — светлая выжигает экран. */
+  .dark:root[data-campaign="winline"] {
+    --accent: 0.32 0.03 73;
+    --accent-foreground: 0.90 0.05 75;
+  }
+
+  .dark:root[data-campaign="pari"] {
+    --accent: 0.32 0.035 184;
+    --accent-foreground: 0.90 0.06 185;
+  }
+
+  /* Цвет турнира перебивает цвет кампании. Специфичность у обоих селекторов
+     одинаковая, поэтому решает порядок — эти правила обязаны идти ниже.
+
+     Нужен он там, где под одним брендом идут два турнира: у PARI это Mixer Cup
+     и Super Mixer, и по одному логотипу их не различить. Mixer Cup своего
+     правила не имеет — он и так забирает бирюзовый цвет кампании.
+
+     Синий здесь тёмный, в отличие от двух светлых выше, поэтому текст на нём
+     белый, а не тёмный. От бирюзы Mixer Cup он отстоит на 69° по тону — это и
+     есть та разница, ради которой правило заведено. */
+  :root[data-tournament="pari_super_mixer"] {
+    --primary: 0.4388 0.1248 252.03;         /* #0b5394 */
+    --primary-foreground: 0.97 0.014 252;
+    --ring: 0.4388 0.1248 252.03;
+    --chart-1: 0.4388 0.1248 252.03;
+    --accent: 0.945 0.030 252;
+    --accent-foreground: 0.34 0.09 252;
+  }
+
+  .dark:root[data-tournament="pari_super_mixer"] {
+    --accent: 0.32 0.035 252;
+    --accent-foreground: 0.90 0.06 252;
+  }
+
+  /* Надзорный режим «все кампании» атрибута не ставит и остаётся на синем. */
+
+
+  /* --- мобильные правила ------------------------------------------------ */
+
+  /* Safari на iOS увеличивает страницу при фокусе в поле, если шрифт меньше
+     16px, и обратно уже не отдаёт. Поэтому на узких экранах поля крупнее. */
+  @media (max-width: 640px) {
+    input,
+    textarea,
+    select,
+    [contenteditable="true"] {
+      font-size: 16px;
+    }
+  }
+
+  /* Ряды фильтров и вкладок уводим в горизонтальную прокрутку вместо переноса:
+     перенос ломает высоту шапок карточек и двигает содержимое под пальцем. */
+  .scroll-row {
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .scroll-row::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Край прокручиваемого ряда растворяется вместо резкого обреза — иначе
+     обрезанная кнопка читается как сломанная вёрстка, а не как «листай
+     дальше». Только на узких экранах: на широких ряд помещается целиком. */
+  @media (max-width: 640px) {
+    .scroll-fade {
+      -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+      mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+    }
+  }
+
+  /* Подсветка тапа в мобильных браузерах — серый прямоугольник поверх кнопки. */
+  button,
+  a,
+  [role="tab"] {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Плавная перекраска при смене контура. Класс висит только доли секунды —
+     постоянный переход на всём дереве сделал бы вялым каждое наведение. */
+  :root.tournament-shift *,
+  :root.tournament-shift *::before,
+  :root.tournament-shift *::after {
+    transition:
+      background-color 240ms ease,
+      border-color 240ms ease,
+      color 240ms ease,
+      fill 240ms ease,
+      stroke 240ms ease;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root.tournament-shift *,
+    :root.tournament-shift *::before,
+    :root.tournament-shift *::after {
+      transition: none;
+    }
+  }
+
+  .dark {
+    --background: 0 0 0;
+    --foreground: 1 0 0;
+    --card: 0.2103 0 267.51;
+    --card-foreground: 0.9461 0 0;
+    --popover: 0.2103 0 267.51;
+    --popover-foreground: 1 0 0;
+    --primary: 0.5144 0.1605 267.44;
+    --primary-foreground: 0.97 0.014 254.604;
+    --secondary: 0.25 0 0;
+    --secondary-foreground: 0.94 0 0;
+    --muted: 0.23 0 0;
+    --muted-foreground: 0.72 0 0;
+    --accent: 0.32 0 0;
+    --accent-foreground: 0.9214 0.0248 257.65;
+    --destructive: 0.704 0.191 22.216;
+    --destructive-foreground: 0.97 0.014 254.604;
+    --success: 0.68 0.15 150;
+    --success-foreground: 0.15 0 0;
+    --warning: 0.78 0.16 75;
+    --warning-foreground: 0.15 0 0;
+    --border: 0.26 0 0;
+    --input: 0.32 0 0;
+    --ring: 0.5144 0.1605 267.44;
+    --chart-1: 0.5144 0.1605 267.44;
+  }
+
+  * {
+    @apply border-border;
   }
   html,
   body,
@@ -12,35 +200,22 @@
     height: 100%;
   }
   body {
-    @apply bg-bg font-sans text-ink antialiased;
+    @apply bg-background font-sans text-foreground antialiased;
     font-synthesis-weight: none;
     text-rendering: optimizeLegibility;
   }
-  ::selection {
-    background: rgba(45, 234, 212, 0.24);
-  }
-  :focus-visible {
-    outline: 2px solid rgba(45, 234, 212, 0.6);
-    outline-offset: 2px;
-    border-radius: 4px;
-  }
-  /* dark scrollbars */
   * {
     scrollbar-width: thin;
-    scrollbar-color: #263039 transparent;
+    scrollbar-color: oklch(var(--border)) transparent;
   }
   *::-webkit-scrollbar {
     width: 10px;
     height: 10px;
   }
   *::-webkit-scrollbar-thumb {
-    background: #263039;
+    background: oklch(var(--border));
     border-radius: 999px;
     border: 2px solid transparent;
-    background-clip: padding-box;
-  }
-  *::-webkit-scrollbar-thumb:hover {
-    background: #33414e;
     background-clip: padding-box;
   }
   @media (prefers-reduced-motion: reduce) {
@@ -48,60 +223,42 @@
     *::before,
     *::after {
       animation-duration: 0.001ms !important;
-      animation-iteration-count: 1 !important;
       transition-duration: 0.001ms !important;
     }
   }
 }
 
-@layer components {
-  .field {
-    @apply h-10 w-full rounded-ctl border border-line bg-bg/60 px-3 text-ink outline-none
-           transition-[border-color,box-shadow] placeholder:text-faint
-           focus:border-brand/70 focus:shadow-[0_0_0_3px_rgba(45,234,212,.12)];
+/* Печать отчёта по смене. «Скачать PDF» ведёт в системный диалог печати, где
+   лист сохраняется в PDF; отдельной библиотеки не берём — она тянет в бандл
+   кириллический шрифт, а браузер это умеет сам.
+
+   На лист уходит только #shift-print-root: остальное приложение прячется
+   целиком, иначе фиксированный диалог занимал бы страницу собой. */
+#shift-print-root {
+  display: none;
+}
+
+@media print {
+  body > *:not(#shift-print-root) {
+    display: none !important;
   }
-  .btn {
-    @apply inline-flex h-10 select-none items-center justify-center gap-2 rounded-ctl border px-4
-           text-sm font-semibold transition-all active:scale-[.98]
-           disabled:pointer-events-none disabled:opacity-45;
+  #shift-print-root {
+    display: block !important;
   }
-  .btn-ghost {
-    @apply btn border-line bg-surface-2/40 text-muted hover:border-line hover:bg-surface-3 hover:text-ink;
+  /* Принтеры по умолчанию выбрасывают фоны — а ими закодированы доли. */
+  * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
-  .btn-brand {
-    @apply btn border-brand/40 bg-brand/10 text-brand hover:border-brand/70 hover:bg-brand/20;
-  }
-  .btn-solid {
-    @apply btn border-transparent bg-brand text-brand-ink shadow-[0_6px_20px_-8px_rgba(45,234,212,.6)]
-           hover:bg-brand-strong;
-  }
-  .btn-danger {
-    @apply btn border-coral/30 bg-coral/5 text-coral hover:border-coral/60 hover:bg-coral/10;
-  }
-  .btn-warn {
-    @apply btn border-amber/30 bg-amber/5 text-amber hover:border-amber/60 hover:bg-amber/10;
-  }
-  .surface {
-    @apply rounded-panel border border-line bg-surface shadow-card;
-  }
-  .chip {
-    @apply inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-2xs font-semibold uppercase;
-  }
-  /* loading skeleton shimmer */
-  .skel {
-    @apply relative overflow-hidden rounded bg-surface-2;
-  }
-  .skel::after {
-    content: "";
-    @apply absolute inset-0;
-    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.06), transparent);
-    transform: translateX(-100%);
-    animation: shimmer 1.4s infinite;
+  @page {
+    size: A4;
+    margin: 14mm;
   }
 }
 
-@layer utilities {
-  .tnum {
-    font-variant-numeric: tabular-nums;
-  }
+/* WYSIWYG editor placeholder (contenteditable has no native placeholder) */
+.rich-editor:empty::before {
+  content: attr(data-placeholder);
+  color: oklch(var(--muted-foreground));
+  pointer-events: none;
 }

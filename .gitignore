@@ -1,6 +1,15 @@
 .env
+# Бэкапы .env содержат те же секреты, что и он сам, но под правило выше не
+# попадают. .env.example — наоборот, часть репозитория.
+.env.*
+!.env.example
 .venv/
+.venv-*/
+node_modules/
 __pycache__/
+# Выгрузки (KYC и пр.) с персональными данными — только локально.
+/*.csv
+.wrangler/
 .pytest_cache/
 .test-tmp/
 pytest-cache-files-*/
@@ -15,3 +24,8 @@ frontend/*.tsbuildinfo
 frontend/vite.config.js
 frontend/vite.config.d.ts
 .claude/
+# Архивы выкладки: артефакты сборки, а не исходники.
+.deploy-*.tar.gz
+# Временные каталоги прогонов тестов и swarm.
+.test-tmp*/
+.swarm/

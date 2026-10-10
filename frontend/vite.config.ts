@@ -1,20 +1,24 @@
-import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
+import path from "node:path";
 
-// FastAPI dev server (uvicorn) — adjust if you run it elsewhere.
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+
+// FastAPI dev server (uvicorn) — adjust with API_TARGET if it runs elsewhere.
 const API_TARGET = process.env.API_TARGET || "http://127.0.0.1:8000";
 
-// Only backend API paths are proxied. Client-side routes (/login, /tickets,
-// /broadcast) are served by Vite. /admin/token + /admin/api/* hit FastAPI.
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+    },
+  },
   server: {
     port: 5173,
+    // Only backend routes are proxied; client-side routes are served by Vite.
     proxy: {
-      "/admin/token": API_TARGET,
-      "/admin/logout": API_TARGET,
-      "/admin/me": API_TARGET,
-      "/admin/api": API_TARGET,
+      "/api": API_TARGET,
+      "/health": API_TARGET,
     },
   },
 });

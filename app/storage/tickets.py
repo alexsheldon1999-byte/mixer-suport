@@ -1,436 +1,936 @@
-from datetime import datetime, timedelta, timezone
+from __future__ import annotations
+
+import json
 from typing import Any
 
-from app.models.ticket import Ticket
-from app.storage.sqlite import SQLiteDatabase
+from app.models import Ticket, TicketMessage
+from app.storage.db import Database, utc_now_iso, scope_sql
 
+OPEN_STATUSES = ("open", "in_progress", "answered")
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+# Обращение от незарегистрированного игрока. Отдельный статус, а не флаг: вся
+# статистика и вся очередь считают по 'closed' и по OPEN_STATUSES, поэтому
+# такое обращение выпадает из них само — и из выгрузки в таблицу тоже.
+# Смотреть его можно только через отдельный фильтр в панели.
+UNAUTHORIZED = "unauthorized"
+
+# Обращение, признанное флудом. Отдельный статус, а не «закрыт»: вся статистика
+# — выплаты, KPI, «закрыто за смену», архив — считает по 'closed', поэтому
+# помеченное так обращение выпадает из подсчётов само, без правки каждого места.
+DISCARDED = "discarded"
+
+# С какого момента идёт секундомер реакции менеджера. Один текст на все запросы:
+# время реакции считают и дашборд, и журнал SLA, и разойтись они не имеют права.
+#
+# Эскалация годится в старт, только если она раньше ответа. Отметка, вставшая
+# позже, означает лишь, что менеджер обогнал воркера, пока тот ходил в модель, —
+# отсчёт от неё давал отрицательное время. Такие тикеты выпадали из среднего
+# молча, и выпадали самые быстрые.
+_REACTION_START = """
+    CASE WHEN escalated_at_utc IS NOT NULL AND escalated_at_utc <= first_response_at_utc
+         THEN escalated_at_utc ELSE created_at_utc END
+"""
 
 
 class TicketRepository:
-    def __init__(self, db: SQLiteDatabase) -> None:
+    def __init__(self, db: Database) -> None:
         self.db = db
 
-    def count_today_tickets(self, utc_day_start: str, utc_day_end: str) -> int:
+    # ------------------------------------------------------------------ reads
+    def get_by_id(self, ticket_id: int) -> Ticket | None:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+            return Ticket.from_row(row) if row else None
+
+    def get_open_for_user(
+        self, platform: str, external_user_id: str, tournament: str | None = None,
+        source: str | None = None, statuses: tuple[str, ...] = OPEN_STATUSES,
+    ) -> Ticket | None:
+        """One open ticket per user PER TOURNAMENT **PER SOURCE**.
+
+        The source has to be part of the key: a ticket stores the
+        `conversation_ref` of its first message, so merging a channel comment
+        into an open channel-DM ticket would send the CM's reply back to the DM
+        topic instead of the comment thread the user actually wrote in.
+        """
+        where = [
+            "platform = ?", "external_user_id = ?",
+            f"status IN ({','.join('?' * len(statuses))})",
+        ]
+        params: list = [platform, external_user_id, *statuses]
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        if source is not None:
+            where.append("source = ?")
+            params.append(source)
         with self.db.connect() as conn:
             row = conn.execute(
-                """
-                SELECT COUNT(*) FROM tickets
-                WHERE created_at_utc >= ? AND created_at_utc < ?
-                AND status != 'preview' AND ticket_code != ''
-                """,
-                (utc_day_start, utc_day_end),
+                f"SELECT * FROM tickets WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT 1",
+                params,
             ).fetchone()
-            return row[0]
+            return Ticket.from_row(row) if row else None
 
-    def next_ticket_code(
+    def list_tickets(
+        self, *, scope: str = "all", cm_id: int | None = None,
+        tournament: str | None = None, query: str | None = None, limit: int = 300,
+    ) -> list[Ticket]:
+        """Non-closed tickets. scope: 'all' | 'mine' | 'unassigned'.
+
+        `query` ищет по коду заявки, нику, имени и тексту сообщений — включая
+        переписку, а не только первое обращение: менеджер помнит фразу из
+        середины разговора, а не его начало.
+
+        ponytail: поиск идёт перебором с LIKE по ticket_messages (O(n)); на
+        сотнях открытых тикетов это незаметно. Апгрейд — индекс FTS5, как и для
+        архива закрытых.
+        """
+        statuses = (UNAUTHORIZED,) if scope == "unauthorized" else OPEN_STATUSES
+        where = [f"t.status IN ({','.join('?' * len(statuses))})"]
+        params: list = [*statuses]
+        if scope == "mine":
+            where.append("t.assigned_cm_id = ?")
+            params.append(cm_id)
+        elif scope == "unassigned":
+            where.append("t.assigned_cm_id IS NULL")
+        if tournament:
+            clause, args = scope_sql("t.tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        join = ""
+        if query and query.strip():
+            # Экранируем подстановочные знаки в пользовательском вводе, иначе
+            # запрос «100%» превратится в «найди что угодно».
+            esc = query.strip().replace("\\", r"\\").replace("%", r"\%").replace("_", r"\_")
+            like = f"%{esc.lower()}%"
+            join = "LEFT JOIN ticket_messages m ON m.ticket_id = t.id"
+            fields = ("t.ticket_code", "t.external_username", "t.display_name",
+                      "t.first_text", "m.text")
+            where.append(
+                "(" + " OR ".join(f"pylower({f}) LIKE ? ESCAPE '\\'" for f in fields) + ")"
+            )
+            params += [like] * len(fields)
+        params.append(limit)
+        # «Мои» — это переписки, а не очередь: менеджер уже выбрал, чем занят, и
+        # ждёт продолжения разговора. Поэтому порядок как в мессенджере — сверху
+        # тот, где последнее движение. В пуле наоборот: там ещё не разобранная
+        # очередь, и её выстраивает приоритет темы.
+        order = (
+            "t.last_activity_at_utc DESC"
+            if scope == "mine"
+            else "CASE WHEN t.status = 'open' THEN 0 ELSE 1 END, t.priority, t.last_activity_at_utc DESC"
+        )
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                # DISTINCT: соединение с сообщениями даёт строку на каждое совпадение.
+                f"SELECT DISTINCT t.* FROM tickets t {join} WHERE {' AND '.join(where)} "
+                f"ORDER BY {order} LIMIT ?",
+                params,
+            ).fetchall()
+            return [Ticket.from_row(row) for row in rows]
+
+    def last_messages(self, ticket_ids: list[int]) -> dict[int, dict]:
+        """Последнее живое сообщение каждой переписки — для списка обращений.
+
+        Список показывал первое сообщение, и у долгого разговора строка врала:
+        восьмидневная переписка выглядела как новое «добрый день», на которое
+        никто не ответил. Менеджеры звали такие строки фантомными.
+
+        Удалённые пропускаем: показывать в списке то, чего в переписке уже нет,
+        значит обещать сообщение, которого менеджер там не найдёт.
+        """
+        if not ticket_ids:
+            return {}
+        placeholders = ",".join("?" * len(ticket_ids))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.ticket_id, m.text, m.direction, m.author_type, m.attachments_json
+                FROM ticket_messages m
+                JOIN (
+                    SELECT ticket_id, MAX(id) AS last_id FROM ticket_messages
+                    WHERE ticket_id IN ({placeholders}) AND deleted_at_utc IS NULL
+                    GROUP BY ticket_id
+                ) last ON last.last_id = m.id
+                """,
+                ticket_ids,
+            ).fetchall()
+            return {int(row["ticket_id"]): dict(row) for row in rows}
+
+    # ------------------------------------------------------------- analytics
+    def reaction_rows(
+        self, since_iso: str, until_iso: str, cm_id: int | None = None, tournament: str | None = None
+    ) -> list[dict]:
+        """created_at / first_response_at for tickets first answered in [since, until).
+
+        Отсчёт идёт от эскалации, если она была: пока с игроком общался ИИ,
+        менеджер физически не мог ответить, и ставить ему эти минуты в минус
+        нечестно. Для тикетов без ИИ `escalated_at_utc` пуст и берётся создание —
+        историческая статистика не меняется (docs/AI.md §5).
+
+        Эскалация берётся только если она **раньше** ответа. Отметка, которая
+        встала позже, — не старт секундомера, а след воркера, дописавшего её,
+        когда менеджер уже ответил; отсчёт от неё давал отрицательное время, а
+        такие тикеты молча выпадали из среднего. Выпадали при этом самые
+        быстрые: чем скорее менеджер отвечает, тем вернее он обгоняет модель.
+        """
+        # Перенесённые обращения из статистики времени исключены: их часы
+        # ожидания не принадлежат ни одному менеджеру.
+        # Отказные и безавторизационные не в счёт: и то и другое означает
+        # «этой работы не было», а час ожидания у отказного обращения иначе
+        # ложится менеджеру в худшую реакцию.
+        where = ["first_response_at_utc >= ?", "first_response_at_utc < ?",
+                 "first_response_by_cm_id IS NOT NULL", "carried_over_at_utc IS NULL",
+                 f"status NOT IN ('{DISCARDED}', '{UNAUTHORIZED}')"]
+        params: list = [since_iso, until_iso]
+        if cm_id is not None:
+            where.append("first_response_by_cm_id = ?")
+            params.append(cm_id)
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT first_response_by_cm_id AS cm_id, tournament, "
+                f"{_REACTION_START} AS created_at_utc, first_response_at_utc "
+                f"FROM tickets WHERE {' AND '.join(where)}",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def closed_tickets(
+        self, since_iso: str, until_iso: str, cm_id: int | None = None, tournament: str | None = None
+    ) -> list[Ticket]:
+        where = ["status = 'closed'", "closed_at_utc >= ?", "closed_at_utc < ?"]
+        params: list = [since_iso, until_iso]
+        if cm_id is not None:
+            where.append("closed_by_cm_id = ?")
+            params.append(cm_id)
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM tickets WHERE {' AND '.join(where)} ORDER BY closed_at_utc DESC",
+                params,
+            ).fetchall()
+            return [Ticket.from_row(r) for r in rows]
+
+    def search_closed(
         self,
-        counter_key: str,
-        shift: str,
-        shift_start_utc: str,
-        shift_end_utc: str,
-    ) -> str:
-        now = _utc_now()
+        *,
+        query: str | None = None,
+        category: str | None = None,
+        platform: str | None = None,
+        tournament: str | None = None,
+        since_iso: str | None = None,
+        until_iso: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Ticket]:
+        """History archive: closed tickets, newest first, with optional filters and
+        a case-insensitive search over ticket code, first message and message bodies.
+
+        ponytail: the text search does a LIKE scan over ticket_messages (O(n));
+        fine for an admin archive, upgrade to an FTS5 index if it gets slow.
+        """
+        where = ["t.status = 'closed'"]
+        params: list = []
+        join = ""
+        if category:
+            if category == "Другое":
+                where.append("(t.category = ? OR t.category LIKE ?)")
+                params += [category, f"{category}: %"]
+            else:
+                where.append("t.category = ?")
+                params.append(category)
+        if platform:
+            where.append("t.platform = ?")
+            params.append(platform)
+        if since_iso:
+            where.append("t.closed_at_utc >= ?")
+            params.append(since_iso)
+        if until_iso:
+            where.append("t.closed_at_utc < ?")
+            params.append(until_iso)
+        if tournament:
+            clause, args = scope_sql("t.tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        if query:
+            # Escape LIKE wildcards in user input, then match case-insensitively.
+            esc = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{esc.lower()}%"
+            join = "LEFT JOIN ticket_messages m ON m.ticket_id = t.id"
+            where.append(
+                "(pylower(t.ticket_code) LIKE ? ESCAPE '\\' "
+                "OR pylower(t.first_text) LIKE ? ESCAPE '\\' "
+                "OR pylower(m.text) LIKE ? ESCAPE '\\')"
+            )
+            params += [like, like, like]
+        params += [limit, offset]
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT DISTINCT t.* FROM tickets t {join} WHERE {' AND '.join(where)} "
+                f"ORDER BY t.closed_at_utc DESC LIMIT ? OFFSET ?",
+                params,
+            ).fetchall()
+            return [Ticket.from_row(r) for r in rows]
+
+    def open_summary(self, tournament: str | None = None) -> dict[str, int]:
+        where = [f"status IN ({','.join('?' * len(OPEN_STATUSES))})"]
+        params: list = [*OPEN_STATUSES]
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        with self.db.connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS total, "
+                f"SUM(CASE WHEN assigned_cm_id IS NULL THEN 1 ELSE 0 END) AS unassigned "
+                f"FROM tickets WHERE {' AND '.join(where)}",
+                params,
+            ).fetchone()
+        total = int(row["total"] or 0)
+        unassigned = int(row["unassigned"] or 0)
+        return {"open": total, "unassigned": unassigned, "assigned": total - unassigned}
+
+    def open_assigned_counts(self, tournament: str | None = None) -> dict[int, int]:
+        where = ["assigned_cm_id IS NOT NULL", f"status IN ({','.join('?' * len(OPEN_STATUSES))})"]
+        params: list = [*OPEN_STATUSES]
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT assigned_cm_id, COUNT(*) AS n FROM tickets "
+                f"WHERE {' AND '.join(where)} GROUP BY assigned_cm_id",
+                params,
+            ).fetchall()
+            return {int(r["assigned_cm_id"]): int(r["n"]) for r in rows}
+
+    # ------------------------------------------------------------- retention
+    def stale_ticket_ids(self, cutoff_iso: str) -> list[int]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM tickets WHERE last_activity_at_utc < ?", (cutoff_iso,)
+            ).fetchall()
+            return [int(r["id"]) for r in rows]
+
+    def media_ids_for(self, ticket_ids: list[int]) -> list[str]:
+        if not ticket_ids:
+            return []
+        placeholders = ",".join("?" * len(ticket_ids))
+        media_ids: list[str] = []
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT attachments_json FROM ticket_messages WHERE ticket_id IN ({placeholders}) "
+                f"AND attachments_json IS NOT NULL",
+                ticket_ids,
+            ).fetchall()
+        for r in rows:
+            try:
+                for att in json.loads(r["attachments_json"]) or []:
+                    if att.get("media_id"):
+                        media_ids.append(att["media_id"])
+            except (ValueError, TypeError, AttributeError):
+                continue
+        return media_ids
+
+    def media_messages_before(self, cutoff_iso: str) -> list[dict]:
+        """Messages older than the cutoff that still hold a downloadable media file.
+        Once stripped the attachment has no media_id, so it stops matching here —
+        the pass is naturally idempotent."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, attachments_json FROM ticket_messages "
+                "WHERE created_at_utc < ? AND attachments_json LIKE '%\"media_id\"%'",
+                (cutoff_iso,),
+            ).fetchall()
+            return [{"id": int(r["id"]), "attachments_json": r["attachments_json"]} for r in rows]
+
+    def set_message_attachments(self, message_id: int, attachments_json: str | None) -> None:
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE ticket_messages SET attachments_json = ? WHERE id = ?",
+                (attachments_json, message_id),
+            )
+
+    def delete_tickets(self, ticket_ids: list[int]) -> int:
+        if not ticket_ids:
+            return 0
+        placeholders = ",".join("?" * len(ticket_ids))
+        with self.db.connect() as conn:
+            # ticket_messages cascade via FK ON DELETE CASCADE.
+            cur = conn.execute(f"DELETE FROM tickets WHERE id IN ({placeholders})", ticket_ids)
+            return cur.rowcount
+
+    def closed_counts(self, since_iso: str, until_iso: str, tournament: str | None = None) -> dict[int, int]:
+        where = ["status = 'closed'", "closed_by_cm_id IS NOT NULL", "closed_at_utc >= ?", "closed_at_utc < ?"]
+        params: list = [since_iso, until_iso]
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT closed_by_cm_id, COUNT(*) AS n FROM tickets "
+                f"WHERE {' AND '.join(where)} GROUP BY closed_by_cm_id",
+                params,
+            ).fetchall()
+            return {int(r["closed_by_cm_id"]): int(r["n"]) for r in rows}
+
+    def waiting_rows(self) -> list[dict]:
+        """Открытые обращения с временем последних сообщений в обе стороны.
+
+        Системные сообщения и удалённые ответы за ход менеджера не считаются:
+        автоматическое «принято в работу» не отвечает игроку, а стёртый ответ
+        он не видел.
+
+        Ничейные обращения тоже здесь. Раньше стоял фильтр по владельцу, и
+        обращение, которого никто не взял, оставалось без часиков и без
+        напоминания навсегда — то есть ровно то, о чём напомнить важнее всего.
+        """
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT t.id, t.ticket_code, t.tournament, t.assigned_cm_id,
+                       t.waiting_for, t.waiting_since_utc,
+                       t.alerted_awaiting_user_for_utc, t.alerted_awaiting_cm_for_utc,
+                       (SELECT MAX(m.created_at_utc) FROM ticket_messages m
+                         WHERE m.ticket_id = t.id AND m.direction = 'in') AS last_in,
+                       (SELECT MAX(m.created_at_utc) FROM ticket_messages m
+                         WHERE m.ticket_id = t.id AND m.direction = 'out'
+                           AND m.author_type IN ('cm', 'ai')
+                           AND m.deleted_at_utc IS NULL) AS last_out
+                FROM tickets t
+                WHERE t.status IN ({','.join('?' * len(OPEN_STATUSES))})
+                """,
+                OPEN_STATUSES,
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def set_waiting(self, ticket_id: int, waiting_for: str | None, since: str | None) -> None:
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE tickets SET waiting_for = ?, waiting_since_utc = ? WHERE id = ?",
+                (waiting_for, since, ticket_id),
+            )
+
+    def mark_waiting_alerted(self, ticket_id: int, waiting_for: str, since: str) -> None:
+        """Запомнить, о каком именно сообщении уже уведомили."""
+        column = (
+            "alerted_awaiting_user_for_utc" if waiting_for == "user" else "alerted_awaiting_cm_for_utc"
+        )
+        with self.db.connect() as conn:
+            conn.execute(f"UPDATE tickets SET {column} = ? WHERE id = ?", (since, ticket_id))
+
+    def sla_rows(self, since_iso: str, until_iso: str, cm_id: int) -> list[dict]:
+        """Данные для KPI и журнала SLA.
+
+        Берём обращения, на которые менеджер ответил первым за отрезок, плюс
+        взятые им в работу и оставшиеся без ответа: в KPI они не идут, но в
+        журнале обязаны быть видны — иначе «взял и бросил» никак не заметить.
+
+        Регламент требует к 6-й минуте решение либо статус, поэтому нужен
+        момент второго сообщения менеджера, а не только первого.
+
+        Перенесённые обращения не берём: отсчёт у них идёт от сообщения игрока
+        с прошлой смены, и подхвативший менеджер получил бы чужую просрочку."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.id, t.ticket_code, t.display_name, t.external_username,
+                       t.first_claim_at_utc,
+                       t.tournament, t.source, t.platform, t.topic, t.priority,
+                       t.ai_state, t.carried_over_at_utc,
+                       CASE WHEN t.escalated_at_utc IS NOT NULL
+                                 AND t.escalated_at_utc <= t.first_response_at_utc
+                            THEN t.escalated_at_utc ELSE t.created_at_utc END AS started_at,
+                       t.first_response_at_utc, t.closed_at_utc,
+                       (SELECT MIN(m.created_at_utc) FROM ticket_messages m
+                         WHERE m.ticket_id = t.id AND m.direction = 'out'
+                           AND m.author_type IN ('cm', 'ai')
+                           AND m.created_at_utc > t.first_response_at_utc) AS follow_up_at
+                FROM tickets t
+                WHERE t.carried_over_at_utc IS NULL
+                  AND t.status NOT IN ('discarded', 'unauthorized') AND (
+                        (t.first_response_by_cm_id = ?
+                         AND t.first_response_at_utc >= ? AND t.first_response_at_utc < ?)
+                     OR (t.assigned_cm_id = ? AND t.first_response_at_utc IS NULL
+                         AND t.claimed_at_utc >= ? AND t.claimed_at_utc < ?)
+                     -- Взял и отказался, не ответив: закрепления уже нет, но из
+                     -- журнала это исчезать не должно — иначе отказ становится
+                     -- способом убрать неудобное обращение из своей смены.
+                     OR (t.released_by_cm_id = ? AND t.first_response_at_utc IS NULL
+                         AND t.released_at_utc >= ? AND t.released_at_utc < ?)
+                      )
+                ORDER BY COALESCE(t.first_response_at_utc, t.claimed_at_utc, t.released_at_utc)
+                """,
+                (cm_id, since_iso, until_iso, cm_id, since_iso, until_iso,
+                 cm_id, since_iso, until_iso),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def claimed_count(self, since_iso: str, until_iso: str, cm_id: int,
+                      tournament: str | None = None) -> int:
+        """Сколько обращений менеджер взял в работу за отрезок — для отчёта по
+        смене. Взятые считаются отдельно от закрытых: часть уходит смещику."""
+        # Отказное обращение — не работа: в «взято в работу» оно не идёт, как
+        # не идёт ни в закрытые, ни в KPI.
+        where = ("assigned_cm_id = ? AND claimed_at_utc >= ? AND claimed_at_utc < ? "
+                 f"AND status NOT IN ('{DISCARDED}', '{UNAUTHORIZED}')")
+        params: list = [cm_id, since_iso, until_iso]
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where += f" AND {clause}"
+            params.extend(args)
+        with self.db.connect() as conn:
+            row = conn.execute(f"SELECT COUNT(*) AS n FROM tickets WHERE {where}", params).fetchone()
+            return int(row["n"])
+
+    def get_messages(self, ticket_id: int) -> list[TicketMessage]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM ticket_messages WHERE ticket_id = ? ORDER BY id",
+                (ticket_id,),
+            ).fetchall()
+            return [TicketMessage.from_row(row) for row in rows]
+
+    def get_message(self, message_id: int) -> TicketMessage | None:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM ticket_messages WHERE id = ?", (message_id,)).fetchone()
+            return TicketMessage.from_row(row) if row else None
+
+    def mark_message_deleted(self, message_id: int, cm_id: int) -> None:
+        """Пометить ответ удалённым. Текст и вложения остаются в базе: переписка
+        нужна для разбора спорных ситуаций, а пользователю сообщение уже не видно."""
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE ticket_messages SET deleted_at_utc = ?, deleted_by_cm_id = ? WHERE id = ?",
+                (utc_now_iso(), cm_id, message_id),
+            )
+
+    def set_topic(self, ticket_id: int, topic: str, priority: int) -> None:
+        """Result of the AI classification; priority is derived from the topic."""
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE tickets SET topic = ?, priority = ? WHERE id = ?", (topic, priority, ticket_id)
+            )
+
+    def set_ai_state(self, ticket_id: int, state: str) -> None:
+        with self.db.connect() as conn:
+            conn.execute("UPDATE tickets SET ai_state = ? WHERE id = ?", (state, ticket_id))
+
+    def mark_ai_replied(self, ticket_id: int) -> None:
+        now = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE tickets SET ai_state = 'answered', ai_replied_at_utc = COALESCE(ai_replied_at_utc, ?), "
+                "last_activity_at_utc = ? WHERE id = ?",
+                (now, now, ticket_id),
+            )
+
+    def mark_escalated(self, ticket_id: int, *, handover: bool = True) -> None:
+        """Обращение ушло человеку. `handover` — была ли передача настоящей.
+
+        Отметка времени — старт секундомера реакции менеджера, поэтому ставится
+        не всегда:
+
+        * `handover=False` — ИИ с игроком не разговаривал (режим черновиков), и
+          передавать было нечего: обращение было человеческим с самого начала;
+        * уже есть первый ответ — менеджер обогнал воркера, пока тот ходил в
+          модель. Поставить отметку сейчас значило бы запустить секундомер после
+          финиша и получить отрицательное время реакции.
+
+        Статус `ai_state` проставляется в обоих случаях: он про то, что делал
+        ИИ, и на метрики не влияет.
+        """
+        now = utc_now_iso()
         with self.db.connect() as conn:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO ticket_counters (
-                    counter_key, shift, shift_start_utc, shift_end_utc, last_seq, updated_at_utc
-                )
-                VALUES (?, ?, ?, ?, 0, ?)
+                UPDATE tickets
+                   SET ai_state = 'escalated',
+                       escalated_at_utc = CASE
+                           WHEN ? AND first_response_at_utc IS NULL
+                               THEN COALESCE(escalated_at_utc, ?)
+                           ELSE escalated_at_utc
+                       END
+                 WHERE id = ?
                 """,
-                (counter_key, shift, shift_start_utc, shift_end_utc, now),
+                (1 if handover else 0, now, ticket_id),
             )
-            row = conn.execute(
-                """
-                UPDATE ticket_counters
-                SET last_seq = last_seq + 1, updated_at_utc = ?
-                WHERE counter_key = ?
-                RETURNING last_seq
-                """,
-                (now, counter_key),
-            ).fetchone()
-            seq = int(row["last_seq"])
-        return f"{counter_key}-{seq:02d}"
 
+    def count_ai_replies(self, ticket_id: int) -> int:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM ticket_messages WHERE ticket_id = ? AND author_type = 'ai'",
+                (ticket_id,),
+            ).fetchone()
+            return int(row["n"])
+
+    def update_conversation_ref(self, ticket_id: int, ref: dict[str, Any]) -> None:
+        """Always answer where the user wrote last — inside one source the exact
+        thread can still change (a second comment under a different post)."""
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE tickets SET conversation_ref = ? WHERE id = ?",
+                (json.dumps(ref, ensure_ascii=False), ticket_id),
+            )
+
+    def new_counts_by_tournament(self) -> dict[str, int]:
+        """Tickets nobody has taken yet — the "Новый" badge — per tournament."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT tournament, COUNT(*) AS n FROM tickets WHERE status = 'open' GROUP BY tournament"
+            ).fetchall()
+            return {row["tournament"]: int(row["n"]) for row in rows}
+
+    def unread_rows(self, cm_id: int) -> list[dict]:
+        """Непрочитанные входящие, которые касаются этого менеджера.
+
+        Два случая. Первый — его собственные тикеты: чужой непрочитанный не его
+        работа, и значок обязан уметь дойти до нуля. Второй — обращения,
+        вернувшиеся в пул при пересдаче смены: у них владельца нет, но диалог
+        уже вели, и ответ игрока не должен остаться неуслышанным никем.
+        """
+        placeholders = ",".join("?" * len(OPEN_STATUSES))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT t.id AS ticket_id, t.tournament AS tournament, t.ticket_code AS ticket_code,
+                       t.assigned_cm_id AS assigned_cm_id,
+                       t.carried_over_at_utc IS NOT NULL AS carried_over,
+                       COUNT(m.id) AS unread
+                FROM tickets t
+                JOIN ticket_messages m ON m.ticket_id = t.id AND m.direction = 'in'
+                LEFT JOIN ticket_reads r ON r.ticket_id = t.id AND r.cm_id = ?
+                WHERE (
+                        t.assigned_cm_id = ?
+                        OR (t.assigned_cm_id IS NULL AND t.carried_over_at_utc IS NOT NULL)
+                      )
+                  AND t.status IN ({placeholders})
+                  AND m.id > COALESCE(r.last_read_message_id, 0)
+                GROUP BY t.id
+                """,
+                [cm_id, cm_id, *OPEN_STATUSES],
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def awaiting_cm_rows(self, cm_id: int) -> list[dict]:
+        """Обращения, где ход за менеджером дольше порога (`waiting_for = 'cm'`).
+
+        Вопрос здесь другой, чем у `unread_rows`. Тот спрашивает «чего я не
+        видел», и просмотр диалога обнуляет ответ. Здесь — «что ждёт ответа»,
+        поэтому прочитанное, но неотвеченное остаётся видимым, пока менеджер не
+        сходит. Без этого обращение, которое все открыли и никто не ответил,
+        исчезало из значков насовсем, хотя часики на карточке горели.
+
+        Ничейные обращения считаются всем: раз владельца нет, ход за сменой.
+        Кроме тех, что ещё в статусе `open` — они уже посчитаны как «новые», и
+        второй раз тот же тикет в сумму попадать не должен.
+        """
+        placeholders = ",".join("?" * len(OPEN_STATUSES))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT t.id AS ticket_id, t.tournament AS tournament
+                FROM tickets t
+                WHERE (t.assigned_cm_id = ? OR t.assigned_cm_id IS NULL)
+                  AND t.status IN ({placeholders})
+                  AND t.status != 'open'
+                  AND t.waiting_for = 'cm'
+                """,
+                [cm_id, *OPEN_STATUSES],
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def mark_read(self, cm_id: int, ticket_id: int) -> None:
+        """Opening a conversation reads it up to its newest message."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(id) AS last_id FROM ticket_messages WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO ticket_reads (cm_id, ticket_id, last_read_message_id, updated_at_utc)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(cm_id, ticket_id) DO UPDATE
+                    SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id),
+                        updated_at_utc = excluded.updated_at_utc
+                """,
+                (cm_id, ticket_id, row["last_id"] or 0, utc_now_iso()),
+            )
+
+    def latest_ids_by_tournament(self) -> dict[str, int]:
+        """Newest ticket id per tournament. The panel polls this to notice new
+        tickets; ids grow monotonically, so a bump means "something arrived"."""
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT tournament, MAX(id) AS last_id FROM tickets GROUP BY tournament").fetchall()
+            return {row["tournament"]: int(row["last_id"]) for row in rows}
+
+    def messages_for_tickets(self, ticket_ids: list[int], direction: str = "out") -> list[TicketMessage]:
+        """Messages of several tickets at once — used by the comments feed to
+        interleave the CM answers with the users' comments."""
+        if not ticket_ids:
+            return []
+        placeholders = ",".join("?" * len(ticket_ids))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM ticket_messages WHERE ticket_id IN ({placeholders}) AND direction = ? ORDER BY id",
+                [*ticket_ids, direction],
+            ).fetchall()
+            return [TicketMessage.from_row(row) for row in rows]
+
+    # ----------------------------------------------------------------- writes
     def create(
         self,
-        ticket_code: str,
-        source_type: str,
-        user_id: int,
-        username: str | None,
-        first_name: str | None,
-        user_chat_id: int,
-        user_message_id: int,
-        user_message_thread_id: int | None,
-        user_message_text: str | None,
-        status: str = "new",
-        user_message_date_utc: str | None = None,
-    ) -> "Ticket":
-        now = _utc_now()
-        message_date = user_message_date_utc or now
+        *,
+        status: str = "open",
+        platform: str,
+        external_user_id: str,
+        external_username: str | None,
+        display_name: str | None,
+        conversation_ref: dict[str, Any],
+        first_text: str | None,
+        created_at_utc: str | None = None,
+        ticket_code: str | None = None,
+        tournament: str = "super_mixer",
+        source: str | None = None,
+    ) -> Ticket:
+        now = created_at_utc or utc_now_iso()
         with self.db.connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO tickets (
-                    ticket_code, status, source_type, user_id, username, first_name,
-                    user_chat_id, user_message_id, user_message_thread_id,
-                    user_message_date_utc, user_message_text, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    platform, external_user_id, external_username, display_name,
+                    conversation_ref, first_text, status, created_at_utc,
+                    last_user_msg_at_utc, last_activity_at_utc, ticket_code, tournament, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    ticket_code, status, source_type, user_id, username, first_name,
-                    user_chat_id, user_message_id, user_message_thread_id,
-                    message_date, user_message_text, now,
+                    platform, external_user_id, external_username, display_name,
+                    json.dumps(conversation_ref, ensure_ascii=False),
+                    first_text, status, now, now, now, ticket_code, tournament, source,
                 ),
             )
-            ticket_id = int(cursor.lastrowid)
-        return self.get_by_id(ticket_id)  # type: ignore[return-value]
+            row = conn.execute("SELECT * FROM tickets WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            return Ticket.from_row(row)
 
-    def set_ticket_code(self, ticket_id: int, ticket_code: str) -> None:
-        with self.db.connect() as conn:
-            conn.execute(
-                "UPDATE tickets SET ticket_code = ? WHERE id = ?",
-                (ticket_code, ticket_id),
-            )
-
-    def set_support_message(self, ticket_id: int, support_group_message_id: int) -> None:
-        with self.db.connect() as conn:
-            conn.execute(
-                "UPDATE tickets SET support_group_message_id = ? WHERE id = ?",
-                (support_group_message_id, ticket_id),
-            )
-
-    def mark_reacted(self, ticket_id: int, reacted_by: int) -> None:
-        with self.db.connect() as conn:
-            conn.execute(
-                """
-                UPDATE tickets
-                SET status = 'reacted', reacted_at_utc = ?, reacted_by_user_id = ?
-                WHERE id = ? AND status IN ('new', 'preview')
-                """,
-                (_utc_now(), reacted_by, ticket_id),
-            )
-
-    def mark_answered(self, ticket_id: int, answer_message_id: int) -> None:
-        now = _utc_now()
-        with self.db.connect() as conn:
-            conn.execute(
-                """
-                UPDATE tickets
-                SET status = 'answered',
-                    reacted_at_utc = COALESCE(reacted_at_utc, ?),
-                    answered_at_utc = ?,
-                    answer_message_id = ?
-                WHERE id = ? AND status IN ('new', 'reacted', 'answered')
-                """,
-                (now, now, answer_message_id, ticket_id),
-            )
-
-    def mark_closed(self, ticket_id: int, closed_by: int) -> None:
-        with self.db.connect() as conn:
-            conn.execute(
-                """
-                UPDATE tickets
-                SET status = 'closed', closed_at_utc = ?, closed_by_user_id = ?
-                WHERE id = ? AND status IN ('new', 'reacted', 'answered')
-                """,
-                (_utc_now(), closed_by, ticket_id),
-            )
-
-    def set_sheets_row_number(self, ticket_id: int, row_number: int) -> None:
-        with self.db.connect() as conn:
-            conn.execute(
-                "UPDATE tickets SET sheets_row_number = ? WHERE id = ?",
-                (row_number, ticket_id),
-            )
-
-    def mark_sheets_synced(self, ticket_id: int) -> None:
-        with self.db.connect() as conn:
-            conn.execute("UPDATE tickets SET sheets_synced = 1 WHERE id = ?", (ticket_id,))
-
-    def purge_closed_synced(self, limit: int = 100) -> int:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id FROM tickets
-                WHERE status = 'closed' AND sheets_synced = 1
-                ORDER BY id
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-            ticket_ids = [int(row["id"]) for row in rows]
-            if not ticket_ids:
-                return 0
-            placeholders = ",".join("?" for _ in ticket_ids)
-            conn.execute(f"DELETE FROM ticket_alerts WHERE ticket_id IN ({placeholders})", ticket_ids)
-            conn.execute(f"DELETE FROM ticket_messages WHERE ticket_id IN ({placeholders})", ticket_ids)
-            conn.execute(f"DELETE FROM tickets WHERE id IN ({placeholders})", ticket_ids)
-            return len(ticket_ids)
-
-    def get_by_id(self, ticket_id: int) -> Ticket | None:
-        with self.db.connect() as conn:
-            row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
-            return Ticket(dict(row)) if row else None
-
-    def get_by_support_message(self, support_group_message_id: int) -> Ticket | None:
+    def count_created_between(self, since_iso: str, until_iso: str, tournament: str | None = None) -> int:
+        where = ["created_at_utc >= ?", "created_at_utc < ?"]
+        params: list = [since_iso, until_iso]
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where.append(clause)
+            params.extend(args)
         with self.db.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM tickets WHERE support_group_message_id = ?",
-                (support_group_message_id,),
+                f"SELECT COUNT(*) AS n FROM tickets WHERE {' AND '.join(where)}", params
             ).fetchone()
-            return Ticket(dict(row)) if row else None
+            return int(row["n"] or 0)
 
-    def track_message(self, ticket_id: int, msg_type: str, message_id: int, text: str | None = None) -> None:
+    def set_sheets_row(self, ticket_id: int, row_number: int) -> None:
         with self.db.connect() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO ticket_messages
-                    (ticket_id, msg_type, support_group_message_id, created_at_utc, text)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (ticket_id, msg_type, message_id, _utc_now(), text[:4000] if text else None),
-            )
+            conn.execute("UPDATE tickets SET sheets_row = ? WHERE id = ?", (row_number, ticket_id))
 
-    def get_ticket_by_any_message(self, message_id: int) -> Ticket | None:
-        with self.db.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT t.* FROM tickets t
-                JOIN ticket_messages tm ON t.id = tm.ticket_id
-                WHERE tm.support_group_message_id = ?
-                """,
-                (message_id,),
-            ).fetchone()
-            return Ticket(dict(row)) if row else None
-
-    def get_all_support_message_ids(self, ticket_id: int) -> list[int]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                "SELECT support_group_message_id FROM ticket_messages WHERE ticket_id = ?",
-                (ticket_id,),
-            ).fetchall()
-            return [r[0] for r in rows]
-
-    def get_user_reply_ids(self, ticket_id: int) -> list[int]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT support_group_message_id FROM ticket_messages
-                WHERE ticket_id = ? AND msg_type = 'user_reply'
-                """,
-                (ticket_id,),
-            ).fetchall()
-            return [r[0] for r in rows]
-
-    def get_answer_delivered_ids(self, ticket_id: int) -> list[int]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT support_group_message_id FROM ticket_messages
-                WHERE ticket_id = ? AND msg_type = 'answer_delivered'
-                """,
-                (ticket_id,),
-            ).fetchall()
-            return [r[0] for r in rows]
-
-    def get_open_direct_by_dm_topic(self, user_chat_id: int, topic_id: int) -> Ticket | None:
-        with self.db.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM tickets
-                WHERE source_type = 'direct'
-                AND user_chat_id = ?
-                AND user_message_thread_id = ?
-                AND status != 'closed'
-                ORDER BY id DESC LIMIT 1
-                """,
-                (user_chat_id, topic_id),
-            ).fetchone()
-            return Ticket(dict(row)) if row else None
-
-    def get_previews_for_user(self, user_id: int, user_chat_id: int, exclude_id: int) -> list["Ticket"]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM tickets
-                WHERE user_id = ? AND user_chat_id = ? AND status = 'preview' AND id != ?
-                ORDER BY id
-                """,
-                (user_id, user_chat_id, exclude_id),
-            ).fetchall()
-            return [Ticket(dict(r)) for r in rows]
-
-    def close_preview(self, ticket_id: int) -> None:
-        with self.db.connect() as conn:
-            conn.execute(
-                """
-                UPDATE tickets
-                SET status = 'closed', closed_at_utc = ?, sheets_synced = 1
-                WHERE id = ? AND status = 'preview'
-                """,
-                (_utc_now(), ticket_id),
-            )
-
-    def get_open_for_user(self, user_id: int, user_chat_id: int) -> Ticket | None:
-        with self.db.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM tickets
-                WHERE user_id = ? AND user_chat_id = ? AND status != 'closed'
-                ORDER BY id DESC LIMIT 1
-                """,
-                (user_id, user_chat_id),
-            ).fetchone()
-            return Ticket(dict(row)) if row else None
-
-    def get_unsync_closed(self, limit: int = 50) -> list[Ticket]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM tickets WHERE status = 'closed' AND sheets_synced = 0 ORDER BY id LIMIT ?",
-                (limit,),
-            ).fetchall()
-            return [Ticket(dict(r)) for r in rows]
-
-    def get_overdue_panel_tickets(self, overdue_seconds: int = 86400) -> list[Ticket]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM tickets
-                WHERE status NOT IN ('preview', 'closed') AND ticket_code != ''
-                  AND (julianday('now') - julianday(created_at_utc)) * 86400 > ?
-                ORDER BY id
-                """,
-                (overdue_seconds,),
-            ).fetchall()
-            return [Ticket(dict(r)) for r in rows]
-
-    def get_ticket_messages(self, ticket_id: int) -> list[dict]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM ticket_messages WHERE ticket_id = ? ORDER BY created_at_utc",
-                (ticket_id,),
-            ).fetchall()
-            return [dict(r) for r in rows]
-
-    def get_open_panel_tickets(self, limit: int = 300) -> list[Ticket]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM tickets
-                WHERE status NOT IN ('preview', 'closed') AND ticket_code != ''
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-            return [Ticket(dict(r)) for r in rows]
-
-    def get_active_tickets(self, limit: int = 100) -> list[Ticket]:
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM tickets WHERE status NOT IN ('preview', 'closed') ORDER BY id LIMIT ?",
-                (limit,),
-            ).fetchall()
-            return [Ticket(dict(r)) for r in rows]
-
-    def get_stale_tickets(
+    def add_message(
         self,
-        threshold_seconds: int,
-        repeat_seconds: int = 1800,
-        limit: int = 50,
-    ) -> list[tuple[Ticket, str]]:
-        rows: list[tuple[Ticket, str]] = []
+        ticket_id: int,
+        *,
+        direction: str,
+        author_type: str,
+        text: str | None = None,
+        author_cm_id: int | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        external_message_id: str | None = None,
+        dedup_key: str | None = None,
+    ) -> None:
         with self.db.connect() as conn:
-            cursor = conn.execute(
+            conn.execute(
                 """
-                SELECT t.*, 'primary_reaction' AS alert_type
-                FROM tickets t
-                WHERE t.status = 'new'
-                  AND t.support_group_message_id IS NOT NULL
-                  AND datetime(t.created_at_utc) <= datetime('now', '-' || ? || ' seconds')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM ticket_alerts a
-                      WHERE a.ticket_id = t.id AND a.alert_type = 'primary_reaction'
-                        AND datetime(a.sent_at_utc) > datetime('now', '-' || ? || ' seconds')
-                  )
-                ORDER BY t.id
-                LIMIT ?
+                INSERT OR IGNORE INTO ticket_messages (
+                    ticket_id, direction, author_type, author_cm_id, text,
+                    attachments_json, external_message_id, dedup_key, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (threshold_seconds, repeat_seconds, limit),
+                (
+                    ticket_id, direction, author_type, author_cm_id,
+                    text[:4000] if text else None,
+                    json.dumps(attachments, ensure_ascii=False) if attachments else None,
+                    external_message_id, dedup_key, utc_now_iso(),
+                ),
             )
-            rows.extend((Ticket(dict(r)), str(r["alert_type"])) for r in cursor.fetchall())
-            remaining = max(limit - len(rows), 0)
-            if remaining:
-                cursor = conn.execute(
-                    """
-                    SELECT t.*, 'secondary_reaction' AS alert_type
-                    FROM tickets t
-                    WHERE t.status = 'reacted'
-                      AND t.support_group_message_id IS NOT NULL
-                      AND t.reacted_at_utc IS NOT NULL
-                      AND datetime(t.reacted_at_utc) <= datetime('now', '-' || ? || ' seconds')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM ticket_alerts a
-                          WHERE a.ticket_id = t.id AND a.alert_type = 'secondary_reaction'
-                            AND datetime(a.sent_at_utc) > datetime('now', '-' || ? || ' seconds')
-                      )
-                    ORDER BY t.id
-                    LIMIT ?
-                    """,
-                    (threshold_seconds, repeat_seconds, remaining),
-                )
-                rows.extend((Ticket(dict(r)), str(r["alert_type"])) for r in cursor.fetchall())
-            remaining = max(limit - len(rows), 0)
-            if remaining:
-                cursor = conn.execute(
-                    """
-                    SELECT t.*, 'close' AS alert_type
-                    FROM tickets t
-                    WHERE t.status = 'answered'
-                      AND t.support_group_message_id IS NOT NULL
-                      AND t.answered_at_utc IS NOT NULL
-                      AND datetime(t.answered_at_utc) <= datetime('now', '-' || ? || ' seconds')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM ticket_alerts a
-                          WHERE a.ticket_id = t.id AND a.alert_type = 'close'
-                            AND datetime(a.sent_at_utc) > datetime('now', '-' || ? || ' seconds')
-                      )
-                    ORDER BY t.id
-                    LIMIT ?
-                    """,
-                    (threshold_seconds, repeat_seconds, remaining),
-                )
-                rows.extend((Ticket(dict(r)), str(r["alert_type"])) for r in cursor.fetchall())
-        return rows
 
-    def record_ticket_alert(self, ticket_id: int, alert_type: str, support_group_message_id: int | None) -> bool:
+    def touch_user_message(self, ticket_id: int, at_utc: str | None = None) -> None:
+        now = at_utc or utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE tickets SET last_user_msg_at_utc = ?, last_activity_at_utc = ? WHERE id = ?",
+                (now, now, ticket_id),
+            )
+
+    def hand_over_shift(self, at_utc: str) -> int:
+        """Открепить незакрытые тикеты и пометить их как перешедшие со смены.
+
+        Время реакции и историю не трогаем: обращение уже вели, и заступающий
+        менеджер продолжает его, а не начинает заново."""
+        with self.db.connect() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE tickets
+                SET assigned_cm_id = NULL, carried_over_at_utc = ?
+                WHERE assigned_cm_id IS NOT NULL
+                  AND status IN ({','.join('?' * len(OPEN_STATUSES))})
+                """,
+                (at_utc, *OPEN_STATUSES),
+            )
+            return cur.rowcount
+
+    def claim(self, ticket_id: int, cm_id: int) -> None:
+        """Взять обращение в работу.
+
+        Отметка переноса НЕ снимается: она навсегда говорит, что обращение
+        пережило границу смены. Раньше взятие её стирало — и подхваченный
+        тикет выглядел свежим, а первый ответ нового менеджера считался от
+        исходного сообщения игрока, давая ему часы просрочки.
+
+        Первичная реакция (первое взятие) записывается один раз и только у
+        непереносившихся обращений: у перенесённого её сделал кто-то другой
+        на прошлой смене.
+        """
+        now = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                UPDATE tickets
+                SET assigned_cm_id = ?, claimed_at_utc = ?, status = 'in_progress',
+                    last_activity_at_utc = ?,
+                    first_claim_at_utc = CASE
+                        WHEN first_claim_at_utc IS NULL AND carried_over_at_utc IS NULL
+                        THEN ? ELSE first_claim_at_utc END,
+                    first_claim_by_cm_id = CASE
+                        WHEN first_claim_by_cm_id IS NULL AND carried_over_at_utc IS NULL
+                        THEN ? ELSE first_claim_by_cm_id END
+                WHERE id = ? AND assigned_cm_id IS NULL AND status != 'unauthorized'
+                """,
+                (cm_id, now, now, now, cm_id, ticket_id),
+            )
+
+    def release(self, ticket_id: int, cm_id: int) -> bool:
+        """Отказаться от обращения — вернуть его в общий пул.
+
+        Отдаём только своё: условие по `assigned_cm_id` не даёт менеджеру
+        снять чужой тикет, а повторный отказ вернёт False вместо тихого «ок».
+
+        Отметку об отказе оставляем в самом обращении и не снимаем при
+        следующем взятии: по ней в журнале SLA видно, кто взял и бросил, даже
+        когда тикет уже подхватил другой. Как только на обращение ответили,
+        эта строка из журнала уходит сама — отвечать было кому.
+        """
+        now = utc_now_iso()
         with self.db.connect() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO ticket_alerts (
-                    ticket_id, alert_type, sent_at_utc, support_group_message_id
-                )
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(ticket_id, alert_type) DO UPDATE SET
-                    sent_at_utc = excluded.sent_at_utc,
-                    support_group_message_id = excluded.support_group_message_id
+                UPDATE tickets
+                SET assigned_cm_id = NULL, status = 'open',
+                    released_at_utc = ?, released_by_cm_id = ?,
+                    last_activity_at_utc = ?
+                WHERE id = ? AND assigned_cm_id = ?
                 """,
-                (ticket_id, alert_type, _utc_now(), support_group_message_id),
+                (now, cm_id, now, ticket_id, cm_id),
             )
             return cursor.rowcount > 0
 
-    def get_without_sheets_row(self, limit: int = 50) -> list[Ticket]:
+    def mark_first_response(self, ticket_id: int, cm_id: int) -> None:
+        now = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                UPDATE tickets
+                SET first_response_at_utc = ?, first_response_by_cm_id = ?
+                WHERE id = ? AND first_response_at_utc IS NULL
+                  -- Обращение перешло со смены: время реакции здесь уже ничьё.
+                  -- Отсчёт идёт от сообщения игрока, которому не один час, и
+                  -- приписывать это подхватившему менеджеру нечестно.
+                  AND carried_over_at_utc IS NULL
+                  -- И у обращений без авторизации: они вне статистики целиком.
+                  AND status != 'unauthorized' 
+                """,
+                (now, cm_id, ticket_id),
+            )
+
+    def set_status(self, ticket_id: int, status: str) -> None:
+        """Сменить статус обращения.
+
+        Обращения без авторизации сюда не поддаются: ответ менеджера не должен
+        превращать их в обычные — иначе они вернулись бы и в очередь, и в
+        статистику. Время последней активности обновляем в любом случае.
+        """
+        now = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE tickets SET status = CASE WHEN status = ? THEN status ELSE ? END, "
+                "last_activity_at_utc = ? WHERE id = ?",
+                (UNAUTHORIZED, status, now, ticket_id),
+            )
+
+    def discard(self, ticket_id: int, cm_id: int) -> bool:
+        """Признать обращение флудом и убрать из работы.
+
+        Кто и когда — пишем в те же поля, что и у закрытия: вопрос «кто это
+        сделал» одинаков в обоих случаях, а отдельные колонки ради статуса
+        плодить незачем. Уже закрытое или убранное второй раз не трогаем —
+        менеджер должен увидеть отказ, а не тихий успех.
+        """
+        now = utc_now_iso()
+        with self.db.connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE tickets
+                SET status = ?, closed_at_utc = ?, closed_by_cm_id = ?,
+                    last_activity_at_utc = ?
+                WHERE id = ? AND status IN ({','.join('?' * len(OPEN_STATUSES))})
+                """,
+                (DISCARDED, now, cm_id, now, ticket_id, *OPEN_STATUSES),
+            )
+            return cursor.rowcount > 0
+
+    def close(self, ticket_id: int, cm_id: int, category: str | None = None) -> None:
+        now = utc_now_iso()
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                UPDATE tickets
+                SET status = 'closed', closed_at_utc = ?, closed_by_cm_id = ?,
+                    category = ?, last_activity_at_utc = ?
+                WHERE id = ?
+                """,
+                (now, cm_id, category, now, ticket_id),
+            )
+
+    def user_history(
+        self, platform: str, external_user_id: str, exclude_id: int,
+        tournament: str | None = None, limit: int = 10,
+    ) -> list[Ticket]:
+        """Past tickets from the same user (any status) in the same tournament —
+        lets the CM see whether the player has contacted support before. Newest first."""
+        where = ["platform = ?", "external_user_id = ?", "id != ?"]
+        params: list = [platform, external_user_id, exclude_id]
+        if tournament:
+            clause, args = scope_sql("tournament", tournament)
+            where.append(clause)
+            params.extend(args)
+        params.append(limit)
         with self.db.connect() as conn:
             rows = conn.execute(
-                """
-                SELECT * FROM tickets
-                WHERE ticket_code != '' AND sheets_row_number IS NULL
-                ORDER BY id LIMIT ?
-                """,
-                (limit,),
+                f"SELECT * FROM tickets WHERE {' AND '.join(where)} "
+                f"ORDER BY created_at_utc DESC LIMIT ?",
+                params,
             ).fetchall()
-            return [Ticket(dict(r)) for r in rows]
+            return [Ticket.from_row(r) for r in rows]
