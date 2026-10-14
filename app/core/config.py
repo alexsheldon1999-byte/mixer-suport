@@ -135,6 +135,24 @@ class Settings(BaseSettings):
             tokens["pari_super_mixer"] = self.pari_super_mixer_discord_bot_token
         return tokens
 
+    # Публикация судейских вопросов в служебную Telegram-группу.
+    #   off  — ничего не отправляется (по умолчанию; задания копятся в очереди);
+    #   mock — «отправка» в память процесса, для локальной проверки без сети;
+    #   live — настоящий бот турнира. Включается только явно, на сервере.
+    # Это отдельный от флага в панели предохранитель: без live в окружении ни
+    # одно служебное сообщение не уйдёт в Telegram, что бы ни включили в панели.
+    judge_telegram_mode: str = "off"
+    # Адрес панели для ссылки «открыть вопрос» в служебной группе. Пусто —
+    # ссылки нет (локально не подставляем выдуманный боевой домен).
+    panel_public_url: str = ""
+
+    @field_validator("judge_telegram_mode")
+    @classmethod
+    def check_judge_mode(cls, value: str) -> str:
+        if value not in ("off", "mock", "live"):
+            raise ValueError("judge_telegram_mode must be off, mock or live")
+        return value
+
     # Web Push: уведомления на заблокированный экран телефона. Без ключей
     # отправка просто не включается — остальная система работает как прежде.
     vapid_public_key: str | None = None

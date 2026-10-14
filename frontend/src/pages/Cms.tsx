@@ -6,6 +6,7 @@ import { toast } from "sonner";
 
 import { CmSettingsDialog } from "@/components/CmSettingsDialog";
 import { CsatSettingsCard, RATING_REFRESH, RatingInline } from "@/components/CsatRating";
+import { JudgeSettingsCard } from "@/components/JudgeSettingsCard";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -86,7 +87,7 @@ function CreateCmDialog() {
                 ["cm", "Поддержка", "обращения и смены"],
                 ["manager", "Менеджер инвайтов", "промокоды"],
                 ["analyst", "Аналитик данных", "сверка верификации"],
-                ["judge", "Судья", "только «проверен или нет»"],
+                ["judge", "Судья", "проверка игроков и вопросы КМ"],
               ] as const).map(([value, label, hint]) => (
                 <button
                   key={value}
@@ -209,6 +210,8 @@ export default function Cms() {
       <ShiftSlotsCard />
 
       <CsatSettingsCard />
+
+      <JudgeSettingsCard />
 
       {isLoading ? (
         <div className="space-y-2">

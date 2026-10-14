@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api import broadcasts as broadcasts_api
 from app.api import invites as invites_api
 from app.api import (
-    ai, auth, cms, comments, csat as csat_api, engagement, kyc as kyc_api, media, payroll,
+    ai, auth, cms, comments, csat as csat_api, engagement, judge as judge_api, kyc as kyc_api, media, payroll,
     push as push_api, registrations, scripts, shift, stats, tickets,
 )
 from app.channels.discord import DiscordAdapter, DiscordClient
@@ -28,6 +28,8 @@ from app.services.push import PushSender
 from app.services.retention import RetentionService
 from app.services.broadcast import BroadcastSender
 from app.services.csat import CsatService
+from app.services.judge import JudgeService
+from app.storage.judge import JudgeRepository
 from app.storage.csat import CsatRepository
 from app.services.richtext import sanitize_telegram_html
 from app.services.shifts import ShiftHandover
@@ -160,6 +162,14 @@ async def lifespan(app: FastAPI):
     service.csat = csat
     app.state.csat = csat
 
+    # Вопросы судьям. Выключены флагом в панели; в Telegram что-либо уходит
+    # только при JUDGE_TELEGRAM_MODE=live (по умолчанию off).
+    judge = JudgeService(
+        JudgeRepository(db), settings_repo, mode=settings.judge_telegram_mode,
+        resolve_adapter=service._resolve_adapter, push=push, public_url=settings.panel_public_url,
+    )
+    app.state.judge = judge
+
     app.state.db = db
     app.state.users = users
     app.state.invites = invite_repo
@@ -233,12 +243,16 @@ async def lifespan(app: FastAPI):
                 media_store=media_store,
                 tournament=tournament,
                 on_callback=csat.handle_telegram_callback,
-                intercept=csat.handle_telegram_message,
+                # Порядок: служебная группа судей → комментарий к оценке →
+                # обычная маршрутизация (её выполняет сам поллер, если никто
+                # сообщение не поглотил).
+                intercept=lambda t, m: judge.handle_telegram_message(t, m) or csat.handle_telegram_message(t, m),
             )
             tasks.append(asyncio.create_task(poller.run()))
             logger.info("telegram poller scheduled", extra={"_tournament": tournament})
         tasks.append(asyncio.create_task(_retention_loop(retention, settings.retention_interval_seconds)))
         tasks.append(asyncio.create_task(_csat_loop(csat)))
+        tasks.append(asyncio.create_task(_judge_loop(judge)))
         if app.state.kyc is not None:
             tasks.append(asyncio.create_task(_didit_sync_loop(app.state.kyc)))
         handover = ShiftHandover(
@@ -336,6 +350,19 @@ async def _csat_loop(csat: CsatService, interval_seconds: int = 5) -> None:
         await asyncio.sleep(interval_seconds)
 
 
+async def _judge_loop(judge: JudgeService, interval_seconds: int = 10) -> None:
+    """Публикации в служебную группу и напоминания о просроченных вопросах.
+    Очередь живёт в базе — перезапуск ничего не теряет."""
+    while True:
+        try:
+            await asyncio.to_thread(judge.run_once)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("judge loop failed", extra={"_error": str(exc)}, exc_info=True)
+        await asyncio.sleep(interval_seconds)
+
+
 async def _retention_loop(retention: RetentionService, interval_seconds: int) -> None:
     from datetime import datetime, timezone
 
@@ -384,6 +411,7 @@ def create_app() -> FastAPI:
     app.include_router(cms.router)
     app.include_router(comments.router)
     app.include_router(csat_api.router)
+    app.include_router(judge_api.router)
     app.include_router(tickets.router)
     app.include_router(stats.router)
     app.include_router(shift.router)

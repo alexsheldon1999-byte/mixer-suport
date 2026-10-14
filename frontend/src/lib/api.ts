@@ -1689,3 +1689,177 @@ function csvQuery(params: Record<string, string | number | null | undefined>): s
   }
   return query.toString();
 }
+
+// --- Вопросы судьям ---
+export type JudgeRequestStatus = "open" | "answered" | "cancelled";
+
+export interface JudgeAnswer {
+  id: number;
+  judge_id: number;
+  judge_name: string | null;
+  answer_text: string;
+  created_at_utc: string;
+}
+
+export interface JudgeRemark {
+  id: number;
+  judge_answer_id: number;
+  source: "telegram";
+  author_display_name: string | null;
+  remark_text: string;
+  status: "new" | "acknowledged";
+  created_at_utc: string;
+}
+
+export interface JudgeRequest {
+  id: number;
+  ticket_id: number;
+  ticket_code: string | null;
+  tournament: string;
+  cm_id: number;
+  cm_name?: string | null;
+  parent_request_id: number | null;
+  round: number;
+  question_text: string;
+  status: JudgeRequestStatus;
+  created_at_utc: string;
+  answered_at_utc: string | null;
+  cancelled_at_utc: string | null;
+  cancellation_reason: string | null;
+  /** Ожидание судьи: до ответа/отмены, у открытого — до сейчас. */
+  waited_seconds: number;
+  answer: JudgeAnswer | null;
+  remarks: JudgeRemark[];
+  unread?: number;
+  remarks_new?: number;
+  remarks_total?: number;
+}
+
+export interface JudgeTicketContext {
+  id: number;
+  ticket_code: string | null;
+  tournament: string;
+  platform: string;
+  source: string | null;
+  status: TicketStatus | "discarded";
+  display_name: string | null;
+  external_username: string | null;
+  created_at_utc: string;
+  closed_at_utc: string | null;
+  messages: {
+    id: number;
+    direction: "in" | "out";
+    author_type: "user" | "cm" | "system" | "ai";
+    text: string | null;
+    created_at_utc: string;
+    attachments: { type: string; file_name?: string; duration?: number }[];
+  }[];
+}
+
+export interface JudgeRequestDetail {
+  request: JudgeRequest;
+  thread: JudgeRequest[];
+  events: { id: number; event: string; actor_name: string | null; at_utc: string; details: Record<string, unknown> | null }[];
+  publications: { kind: string; state: string; last_error: string | null; sent_at_utc: string | null }[];
+  /** null — обращение удалено по сроку хранения, история вопроса осталась. */
+  ticket: JudgeTicketContext | null;
+}
+
+export interface JudgeNotification {
+  id: number;
+  kind: "question" | "answer" | "remark" | "clarify" | "cancelled" | "overdue";
+  judge_request_id: number;
+  judge_remark_id: number | null;
+  ticket_id: number | null;
+  ticket_code: string | null;
+  tournament: string;
+  question_text: string;
+  created_at_utc: string;
+  read_at_utc: string | null;
+}
+
+export interface TimeBreakdown {
+  ticket_open: boolean;
+  lifetime_seconds: number;
+  judge_wait_seconds: number;
+  net_seconds: number;
+  open_pauses: number;
+  provisional: boolean;
+}
+
+export interface JudgeSettings {
+  enabled: boolean;
+  telegram_enabled: boolean;
+  chats: Record<string, { chat_id: string; thread_id: number | null }>;
+  remark_allowlist: string[];
+  overdue_minutes: number;
+  overdue_notify: boolean;
+  /** off | mock | live — задаётся окружением сервера, не панелью. */
+  transport_mode: "off" | "mock" | "live";
+  overdue_limits: [number, number];
+  problems: { id: number; kind: string; state: string; ticket_code: string | null; last_error: string | null }[];
+}
+
+export type JudgeSettingsPatch = Partial<Pick<JudgeSettings,
+  "enabled" | "telegram_enabled" | "chats" | "remark_allowlist" | "overdue_minutes" | "overdue_notify">>;
+
+export type JudgeQueueView = "new" | "open" | "answered" | "remarks" | "all";
+
+/** Ключ повтора: один на открытую форму — двойной клик даёт тот же вопрос. */
+export const newIdempotencyKey = () =>
+  `jq-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+export const getTicketJudgeRequests = (ticketId: number) =>
+  request<{ requests: JudgeRequest[]; enabled: boolean }>(`/api/tickets/${ticketId}/judge-requests`);
+
+export const askJudges = (ticketId: number, question: string, idempotencyKey: string) =>
+  request<{ request: JudgeRequest; created: boolean }>(`/api/tickets/${ticketId}/judge-requests`, {
+    method: "POST",
+    body: JSON.stringify({ question, idempotency_key: idempotencyKey }),
+  });
+
+export const clarifyJudgeRequest = (requestId: number, question: string, idempotencyKey: string) =>
+  request<{ request: JudgeRequest; created: boolean }>(`/api/judge-requests/${requestId}/clarify`, {
+    method: "POST",
+    body: JSON.stringify({ question, idempotency_key: idempotencyKey }),
+  });
+
+export const cancelJudgeRequest = (requestId: number, reason: string) =>
+  request<{ request: JudgeRequest }>(`/api/judge-requests/${requestId}/cancel`, {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+  });
+
+export const getTicketTimeBreakdown = (ticketId: number) =>
+  request<TimeBreakdown>(`/api/tickets/${ticketId}/time-breakdown`);
+
+export const getJudgeQueue = (view: JudgeQueueView, tournament: string | null, order: "desc" | "asc") => {
+  const params = new URLSearchParams({ view, order });
+  if (tournament) params.set("request_tournament", tournament);
+  return request<{ requests: JudgeRequest[] }>(`/api/judge-requests?${params}`);
+};
+
+export const getJudgeRequest = (id: number) => request<JudgeRequestDetail>(`/api/judge-requests/${id}`);
+
+export const answerJudgeRequest = (id: number, answer: string) =>
+  request<{ request: JudgeRequest }>(`/api/judge-requests/${id}/answer`, {
+    method: "POST",
+    body: JSON.stringify({ answer }),
+  });
+
+export const acknowledgeRemark = (id: number) =>
+  request<{ acknowledged: boolean }>(`/api/judge-remarks/${id}/acknowledge`, { method: "POST" });
+
+export const getJudgeNotifications = () =>
+  request<{ notifications: JudgeNotification[]; unread: number }>("/api/judge-requests/notifications");
+
+export const readJudgeNotification = (id: number) =>
+  request<{ ok: boolean }>(`/api/judge-requests/notifications/${id}/read`, { method: "POST" });
+
+export const getJudgeSettings = () => request<JudgeSettings>("/api/judge-requests/settings");
+
+export const updateJudgeSettings = (patch: JudgeSettingsPatch) =>
+  request<JudgeSettings>("/api/judge-requests/settings", { method: "PATCH", body: JSON.stringify(patch) });
+
+export const retryJudgePublication = (jobId: number) =>
+  request<{ ok: boolean }>(`/api/judge-requests/outbox/${jobId}/retry`, { method: "POST" });

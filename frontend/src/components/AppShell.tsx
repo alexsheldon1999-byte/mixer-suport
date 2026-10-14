@@ -1,11 +1,12 @@
 import {
-  BarChart3, BookText, Bot, ClipboardList, History, LayoutDashboard, LogOut, Megaphone, ListChecks, MessageSquare, ShieldCheck, Ticket, TicketCheck, TriangleAlert, Users } from "lucide-react";
+  BarChart3, BookText, Bot, ClipboardList, Gavel, History, LayoutDashboard, LogOut, Megaphone, ListChecks, MessageSquare, ShieldCheck, Ticket, TicketCheck, TriangleAlert, Users } from "lucide-react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 
 import { BrandMark } from "@/components/BrandMark";
 import { CampaignSwitcher } from "@/components/CampaignSwitcher";
 import { CountBadge } from "@/components/CountBadge";
 import { EngagementPrompt } from "@/components/EngagementPrompt";
+import { JudgeBell } from "@/components/JudgeBell";
 import { MobileNav } from "@/components/MobileNav";
 import { ShiftRoster } from "@/components/ShiftRoster";
 import { SoundToggle } from "@/components/SoundToggle";
@@ -55,9 +56,11 @@ const NAV = {
     // таблице нет вовсе — она строится от составов, а они из них выпали.
     { to: "/steam-mismatch", label: "Без связки", icon: TriangleAlert },
   ],
-  // Судья: единственная страница. Меню из одного пункта показывать незачем —
-  // оно не даёт выбора, а занимает место, которого на телефоне и так мало.
-  judge: [],
+  // Судья: проверка игроков и вопросы от менеджеров поддержки.
+  judge: [
+    { to: "/verify", label: "Проверка игроков", icon: ShieldCheck },
+    { to: "/judge-requests", label: "Вопросы от КМ", icon: Gavel },
+  ],
   superuser: [
     { to: "/overview", label: "Обзор", icon: LayoutDashboard },
     // Инвайтов здесь нет: промокоды — работа маркетинга, и мешать её с
@@ -65,6 +68,7 @@ const NAV = {
     { to: "/cms", label: "Менеджеры", icon: Users },
     { to: "/shift-stats", label: "Статистика", icon: BarChart3 },
     { to: "/ai", label: "ИИ", icon: Bot },
+    { to: "/judge-requests", label: "Судьи", icon: Gavel },
     { to: "/players", label: "Игроки", icon: ListChecks },
     // Супервайзеру сверка нужна не ради паспортов, а ради журнала обращений:
     // кто и кого смотрел. Его собственные просмотры пишутся туда же.
@@ -108,7 +112,10 @@ export function AppShell() {
   // органы управления, которые ничего не делают: проверка ищет по всем
   // турнирам сразу, независимо от выбранного.
   const bare = items.length === 0;
-  const showToggle = !bare
+  // Судье контур не нужен: проверка ищет по всем турнирам, а очередь вопросов
+  // фильтрует турнир сама. Переключатель кампании ему бы только врал.
+  const scopeless = bare || user.role === "judge";
+  const showToggle = !scopeless
     && campaign !== ALL_TOURNAMENTS
     && tournamentsIn(campaign).length > 1;
 
@@ -116,10 +123,10 @@ export function AppShell() {
     <div className="flex min-h-screen flex-col">
       <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur">
         <div className="mx-auto flex h-14 w-full max-w-[1200px] items-center gap-4 px-4 sm:px-6">
-          {bare ? (
+          {scopeless ? (
             <span className="flex items-center gap-2">
               <BrandMark className="h-6 w-6 shrink-0 text-primary" aria-hidden />
-              <span className="text-sm font-semibold">Проверка</span>
+              <span className="text-sm font-semibold">{user.role === "judge" ? "Судейская" : "Проверка"}</span>
             </span>
           ) : (
             <CampaignSwitcher />
@@ -157,6 +164,7 @@ export function AppShell() {
                 <TournamentToggle />
               </span>
             )}
+            {(user.role === "cm" || user.role === "judge" || user.role === "superuser") && <JudgeBell />}
             {worksWithQueue && (
               <SoundToggle enabled={soundEnabled} onToggle={toggleSound} permission={permission} />
             )}

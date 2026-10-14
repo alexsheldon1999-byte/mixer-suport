@@ -25,7 +25,8 @@ DISCARDED = "discarded"
 
 
 class CloseRefused(Exception):
-    """Закрытие отклонено: 'not_found' | 'not_closable' | 'not_owner' | 'sending'."""
+    """Закрытие отклонено: 'not_found' | 'not_closable' | 'not_owner' | 'sending' |
+    'judge_pending'."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -929,6 +930,9 @@ class TicketRepository:
                 SET status = ?, closed_at_utc = ?, closed_by_cm_id = ?,
                     last_activity_at_utc = ?
                 WHERE id = ? AND status IN ({','.join('?' * len(OPEN_STATUSES))})
+                  -- С открытым вопросом судьям — сначала отменить вопрос.
+                  AND NOT EXISTS (SELECT 1 FROM judge_requests j
+                                  WHERE j.ticket_id = tickets.id AND j.status = 'open')
                 """,
                 (DISCARDED, now, cm_id, now, ticket_id, *OPEN_STATUSES),
             )
@@ -1121,6 +1125,14 @@ class TicketRepository:
                 (ticket_id,),
             ).fetchone():
                 raise CloseRefused("sending")
+            # Открытый вопрос судьям — открытая пауза ожидания. Закрыть тикет
+            # молча значило бы оставить её без конца; сначала вопрос отменяют
+            # с причиной, и пауза закрывается прозрачно.
+            if conn.execute(
+                "SELECT 1 FROM judge_requests WHERE ticket_id = ? AND status = 'open' LIMIT 1",
+                (ticket_id,),
+            ).fetchone():
+                raise CloseRefused("judge_pending")
             cur = conn.execute(
                 """
                 UPDATE tickets

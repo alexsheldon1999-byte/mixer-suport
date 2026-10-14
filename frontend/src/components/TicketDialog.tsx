@@ -20,6 +20,7 @@ import {
 import { toast } from "sonner";
 
 import { FormattedText } from "@/components/FormattedText";
+import { AskJudgesButton, TicketJudgePanel } from "@/components/JudgeRequests";
 import { MediaAttachment } from "@/components/MediaAttachment";
 import { RichEditor } from "@/components/RichEditor";
 import { AiThinking, SuggestionCard } from "@/components/SuggestionCard";
@@ -511,6 +512,16 @@ export function TicketDialog({
           <HistoryPanel history={data?.history ?? []} onOpen={setHistoryId} />
         )}
 
+        {/* Вопросы судьям — внутренние, отдельно от переписки с игроком. */}
+        {!inHistory && ticket && (
+          <TicketJudgePanel
+            ticketId={ticket.id}
+            ticketCode={ticket.ticket_code}
+            tournament={ticket.tournament}
+            canAct={!effectiveReadOnly && ticket.status !== "closed" && ticket.assigned_cm_id === user?.user_id}
+          />
+        )}
+
         <div className="flex-1 space-y-2 overflow-y-auto bg-muted/30 p-4">
           {isLoading ? (
             <p className="py-8 text-center text-sm text-muted-foreground">Загрузка…</p>
@@ -621,6 +632,19 @@ export function TicketDialog({
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
+
+                {/* Вопрос судьям — только по своему обращению. */}
+                {ticket.assigned_cm_id === user?.user_id && (
+                  <AskJudgesButton
+                    ticketId={ticket.id}
+                    ticketCode={ticket.ticket_code}
+                    tournament={ticket.tournament}
+                    firstResponded={
+                      !!ticket.first_response_at_utc ||
+                      !!messages?.some((m) => m.direction === "out" && m.author_type === "cm" && !m.deleted_at_utc)
+                    }
+                  />
+                )}
 
                 {/* Canned replies live here now — the CM never leaves the chat. */}
                 <ScriptPicker

@@ -24,6 +24,7 @@ const SteamMismatch = lazy(() => import("@/pages/SteamMismatch"));
 const Verify = lazy(() => import("@/pages/Verify"));
 const History = lazy(() => import("@/pages/History"));
 const Regulations = lazy(() => import("@/pages/Regulations"));
+const JudgeRequests = lazy(() => import("@/pages/JudgeRequests"));
 
 function Home() {
   const { user, loading } = useAuth();
@@ -61,6 +62,21 @@ export default function App() {
             element={
               <Suspense fallback={null}>
                 <Verify />
+              </Suspense>
+            }
+          />
+        </Route>
+      </Route>
+
+      {/* Вопросы КМ судьям: судья отвечает, супервайзер следит за очередью.
+          Аналитику не открываются. */}
+      <Route element={<RequireAuth role={["judge", "superuser"]} />}>
+        <Route element={<AppShell />}>
+          <Route
+            path="/judge-requests"
+            element={
+              <Suspense fallback={null}>
+                <JudgeRequests />
               </Suspense>
             }
           />
