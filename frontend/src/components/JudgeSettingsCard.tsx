@@ -11,8 +11,8 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  ApiError, getJudgeSettings, retryJudgePublication, updateJudgeSettings,
-  type JudgeSettings, type JudgeSettingsPatch,
+  ApiError, getJudgeSettings, getMockTelegram, retryJudgePublication, sendMockTelegramReply,
+  updateJudgeSettings, type JudgeSettings, type JudgeSettingsPatch, type MockTelegramMessage,
 } from "@/lib/api";
 import { TOURNAMENTS } from "@/lib/tournaments";
 
@@ -153,6 +153,8 @@ export function JudgeSettingsCard() {
           </Button>
         </div>
 
+        {data.transport_mode === "mock" && <MockTelegramPanel />}
+
         {data.problems.length > 0 && (
           <div className="space-y-2 rounded-lg border border-warning/40 bg-warning/5 p-3">
             <p className="flex items-center gap-2 text-sm font-medium">
@@ -180,5 +182,61 @@ export function JudgeSettingsCard() {
         )}
       </CardContent>
     </Card>
+  );
+}
+
+/** Локальный стенд: «служебная группа» в памяти сервера. Видно, что ушло, и
+ *  можно ответить реплаем на ответ судьи — как участник настоящей группы. */
+function MockTelegramPanel() {
+  const qc = useQueryClient();
+  const log = useQuery({ queryKey: ["judge", "mock-telegram"], queryFn: getMockTelegram, refetchInterval: 5_000 });
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const reply = useMutation({
+    mutationFn: ({ target, text }: { target: MockTelegramMessage; text: string }) => sendMockTelegramReply(target, text),
+    onSuccess: (_res, { target }) => {
+      toast.success("Реплай отправлен в mock-группу");
+      setDrafts((d) => ({ ...d, [target.chat_id + ":" + target.message_id]: "" }));
+      qc.invalidateQueries({ queryKey: ["judge"] });
+    },
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : "Не удалось отправить реплай"),
+  });
+  const sent = log.data?.sent ?? [];
+  return (
+    <div className="space-y-2 rounded-lg border border-dashed p-3">
+      <p className="text-sm font-medium">Mock Telegram — служебная группа (только локально)</p>
+      {!sent.length ? (
+        <p className="text-xs text-muted-foreground">Пока ничего не опубликовано. Очередь обрабатывается раз в 10 секунд.</p>
+      ) : (
+        <ul className="space-y-2">
+          {sent.map((m) => {
+            const key = m.chat_id + ":" + m.message_id;
+            const isAnswer = m.text.includes("Ответ судьи");
+            return (
+              <li key={key} className="rounded-md bg-muted/40 p-2 text-xs">
+                <p className="text-muted-foreground">
+                  #{m.message_id} · чат {m.chat_id}{m.reply_to ? ` · реплай на #${m.reply_to}` : ""}
+                </p>
+                {/* Текст бота — HTML Telegram; показываем как есть, без исполнения. */}
+                <pre className="whitespace-pre-wrap break-words font-sans">{m.text}</pre>
+                {isAnswer && (
+                  <div className="mt-1 flex gap-2">
+                    <Input
+                      className="h-7 text-xs"
+                      placeholder="Реплай на ответ судьи → замечание"
+                      value={drafts[key] ?? ""}
+                      onChange={(e) => setDrafts({ ...drafts, [key]: e.target.value })}
+                    />
+                    <Button size="sm" className="h-7" disabled={!(drafts[key] ?? "").trim() || reply.isPending}
+                      onClick={() => reply.mutate({ target: m, text: (drafts[key] ?? "").trim() })}>
+                      Реплай
+                    </Button>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
   );
 }

@@ -459,6 +459,10 @@ def _build_bot(service: TicketService, ticket_channel_id: int, media_store: Medi
 
 
 def main() -> None:
+    if get_settings().support_channel_mode == "mock":
+        # В демо-режиме каналы поддельные: шлюз подключился бы к настоящему
+        # Discord с боевым токеном. Отказываемся явно.
+        raise RuntimeError("SUPPORT_CHANNEL_MODE=mock: Discord Gateway в демо-режиме не запускается")
     service, settings, media_store = _build_service()
     if len(sys.argv) > 1 and sys.argv[1] == "post-panel":
         # Разовая публикация идёт обычным запросом, без клиента discord.py:

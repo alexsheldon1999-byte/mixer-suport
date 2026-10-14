@@ -20,6 +20,15 @@ export const QUESTION_MAX = 2000;
 
 const tournamentName = (id: string) => TOURNAMENTS[id as TournamentId] ?? id;
 
+/** «Вопрос №2» или «Уточнение №1 к вопросу №2». Разные самостоятельные
+ *  вопросы тикета никогда не получают один номер. */
+export function requestLabel(request: Pick<JudgeRequest, "question_no" | "clarification_no" | "round">) {
+  const number = request.question_no ?? request.round;
+  return request.clarification_no
+    ? `Уточнение №${request.clarification_no} к вопросу №${number}`
+    : `Вопрос №${number}`;
+}
+
 export function dateTime(iso: string | null) {
   if (!iso) return "—";
   return new Date(iso).toLocaleString("ru-RU", {
@@ -44,7 +53,7 @@ export function JudgeRequestBody({ request, thread = [] }: { request: JudgeReque
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <span className="font-medium text-foreground">Вопрос №{request.round}</span>
+        <span className="font-medium text-foreground">{requestLabel(request)}</span>
         <Badge variant={state.variant}>{state.label}</Badge>
         <span>{request.cm_name ?? "КМ"} · {dateTime(request.created_at_utc)}</span>
         <span className="inline-flex items-center gap-1 tabular-nums" title="Время ожидания судьи">
@@ -117,7 +126,7 @@ export function AskJudgesDialog({ open, onOpenChange, ticketId, ticketCode, tour
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>{parent ? `Уточнение к вопросу №${parent.round}` : "Задать вопрос судьям"}</DialogTitle>
+          <DialogTitle>{parent ? `Уточнение к вопросу №${parent.question_no ?? parent.round}` : "Задать вопрос судьям"}</DialogTitle>
         </DialogHeader>
         <p className="text-sm text-muted-foreground">
           Тикет <span className="font-medium text-foreground">{ticketCode ?? `#${ticketId}`}</span> ·{" "}

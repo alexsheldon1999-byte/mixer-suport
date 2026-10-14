@@ -334,3 +334,140 @@ def test_other_roles_cannot_ask(jenv, bad_role):
     make_user(client, f"u_{bad_role}", role=bad_role)
     as_user(client, f"u_{bad_role}", role=bad_role)
     assert ask(jenv).status_code in (401, 403, 428)
+
+
+# ------------------------------------------------- исправление №2: отмена после передачи
+def _cancel(client, request_id, reason="больше не нужно"):
+    return client.post(f"/api/judge-requests/{request_id}/cancel", json={"reason": reason})
+
+
+def _handover_to_second_cm(env):
+    client = env["client"]
+    client.app.state.service.tickets.hand_over_shift(datetime.now(timezone.utc).isoformat())
+    second = make_user(client, "cm_olga", name="Ольга")
+    as_user(client, "cm_olga")
+    assert client.post(f"/api/tickets/{env['ticket'].id}/claim").status_code == 200
+    return second
+
+
+def _snapshot(env):
+    return (row(env, "SELECT status, cancelled_at_utc, cancelled_by FROM judge_requests"),
+            row(env, "SELECT ended_at_utc, end_reason FROM ticket_time_intervals"),
+            row(env, "SELECT event FROM judge_events WHERE event = 'cancelled'"))
+
+
+def test_former_owner_cannot_cancel_after_handover(jenv):
+    client = jenv["client"]
+    request = ask(jenv).json()["request"]
+    _handover_to_second_cm(jenv)
+    before = _snapshot(jenv)
+    as_user(client, "cm_artem")
+    assert _cancel(client, request["id"]).status_code == 403
+    assert _snapshot(jenv) == before
+    assert before[1] == [{"ended_at_utc": None, "end_reason": None}]
+
+
+def test_new_owner_cancels_after_handover(jenv):
+    client = jenv["client"]
+    request = ask(jenv).json()["request"]
+    second = _handover_to_second_cm(jenv)
+    jenv["clock"].advance(minutes=7)
+    assert _cancel(client, request["id"], "игрок сам разобрался").status_code == 200
+    [interval] = _intervals(jenv)
+    assert (interval["end_reason"], interval["ended_by_user_id"]) == ("cancelled", second["id"])
+    seconds = (datetime.fromisoformat(interval["ended_at_utc"])
+               - datetime.fromisoformat(interval["started_at_utc"])).total_seconds()
+    assert seconds == 7 * 60
+    assert row(jenv, "SELECT cancelled_by, cancellation_reason FROM judge_requests")[0] == \
+        {"cancelled_by": second["id"], "cancellation_reason": "игрок сам разобрался"}
+    # Второй раз — не отменяется, интервал не закрывается дважды.
+    assert _cancel(client, request["id"]).status_code == 409
+    assert len(_intervals(jenv)) == 1
+
+
+def test_supervisor_cancels_even_after_ticket_purge(jenv):
+    from tests.judge_support import SUPERUSER, SUPERUSER_PASSWORD, login
+
+    client = jenv["client"]
+    request = ask(jenv).json()["request"]
+    client.app.state.service.tickets.delete_tickets([jenv["ticket"].id])
+    assert _cancel(client, request["id"]).status_code == 403  # тикета нет — КМ не может
+    client.post("/api/auth/logout")
+    login(client, SUPERUSER, SUPERUSER_PASSWORD)
+    assert _cancel(client, request["id"], "тикет удалён по сроку").status_code == 200
+    assert _intervals(jenv)[0]["end_reason"] == "cancelled"
+    assert row(jenv, "SELECT event FROM judge_events WHERE event = 'cancelled'") == [{"event": "cancelled"}]
+
+
+# ------------------------------------------------- исправление №6: нумерация
+def _numbers(env):
+    return [(r["question_no"], r["clarification_no"]) for r in
+            row(env, "SELECT question_no, clarification_no FROM judge_requests ORDER BY id")]
+
+
+def test_questions_and_clarifications_are_numbered_unambiguously(jenv):
+    client = jenv["client"]
+    q1 = ask(jenv).json()["request"]
+    answer(jenv, q1["id"])
+    c1 = client.post(f"/api/judge-requests/{q1['id']}/clarify",
+                     json={"question": "уточнение", "idempotency_key": key()}).json()["request"]
+    answer(jenv, c1["id"])
+    q2 = ask(jenv, text="Другой вопрос").json()["request"]
+    answer(jenv, q2["id"])
+    client.post(f"/api/judge-requests/{q2['id']}/clarify",
+                json={"question": "уточнение 2", "idempotency_key": key()})
+    assert _numbers(jenv) == [(1, 0), (1, 1), (2, 0), (2, 1)]
+
+
+def test_numbering_continues_after_restart(jenv):
+    from app.services.judge import JudgeService
+    from app.storage.judge import JudgeRepository
+
+    q1 = ask(jenv).json()["request"]
+    answer(jenv, q1["id"])
+    state = jenv["client"].app.state
+    restarted = JudgeService(JudgeRepository(state.db), state.settings, clock=jenv["clock"])
+    request, _ = restarted.create(jenv["ticket"].id, jenv["cm"]["id"], "после перезапуска", key())
+    assert (request["question_no"], request["clarification_no"]) == (2, 0)
+
+
+def test_migration_numbers_existing_history(tmp_path):
+    """Обновление базы, где вопросы уже есть: самостоятельные по порядку
+    создания, уточнения — номером своего вопроса. Тексты и время не меняются."""
+    import sqlite3
+
+    from app.storage.db import MIGRATIONS_DIR, Database
+
+    path = tmp_path / "app.db"
+    conn = sqlite3.connect(path)
+    for migration in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        if migration.name >= "058":
+            break
+        try:
+            conn.executescript(migration.read_text(encoding="utf-8"))
+        except sqlite3.OperationalError as exc:
+            assert "duplicate column" in str(exc).lower()
+    rows = [  # id, ticket, parent, round, created
+        (1, 10, None, 1, "2026-10-01T10:00:00+00:00"),
+        (2, 10, 1, 2, "2026-10-01T11:00:00+00:00"),
+        (3, 10, None, 1, "2026-10-01T12:00:00+00:00"),
+        (4, 20, None, 1, "2026-10-01T09:00:00+00:00"),
+        (5, 10, 2, 3, "2026-10-01T13:00:00+00:00"),
+    ]
+    for rid, ticket, parent, rnd, created in rows:
+        conn.execute(
+            "INSERT INTO judge_requests (id, ticket_id, tournament, cm_id, parent_request_id, round, question_text, "
+            "status, created_at_utc, updated_at_utc) VALUES (?, ?, 'super_mixer', 1, ?, ?, ?, 'answered', ?, ?)",
+            (rid, ticket, parent, rnd, f"текст {rid}", created, created),
+        )
+    conn.commit()
+    conn.close()
+
+    db = Database(path)
+    db.initialize()
+    db.initialize()
+    with db.connect() as c:
+        got = {r["id"]: (r["question_no"], r["clarification_no"], r["question_text"], r["created_at_utc"])
+               for r in c.execute("SELECT * FROM judge_requests")}
+    assert {k: v[:2] for k, v in got.items()} == {1: (1, 0), 2: (1, 1), 3: (2, 0), 4: (1, 0), 5: (1, 2)}
+    assert got[3][2:] == ("текст 3", "2026-10-01T12:00:00+00:00")

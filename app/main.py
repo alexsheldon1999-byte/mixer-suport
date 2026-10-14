@@ -9,13 +9,17 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import broadcasts as broadcasts_api
+from app.api import demo as demo_api
 from app.api import invites as invites_api
 from app.api import (
     ai, auth, cms, comments, csat as csat_api, engagement, judge as judge_api, kyc as kyc_api, media, payroll,
     push as push_api, registrations, scripts, shift, stats, tickets,
 )
 from app.channels.discord import DiscordAdapter, DiscordClient
+from app.channels.mock import MockChannelLog, build_mock_adapters
 from app.channels.telegram import TelegramAdapter, TelegramClient, TelegramPoller
+from app.core.demo import assert_demo_safe
+from app.services.tournaments import TOURNAMENTS
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.security import hash_password
@@ -101,17 +105,28 @@ async def lifespan(app: FastAPI):
     )
     # One Telegram bot per tournament → one adapter (telegram:<tournament>) and
     # one poller each. Replies route to the right bot via the ticket's tournament.
-    tg_clients = {
-        t: TelegramClient(token, settings.telegram_socks_proxy)
-        for t, token in settings.telegram_tokens().items()
-    }
-    adapters: dict = {f"telegram:{t}": TelegramAdapter(c) for t, c in tg_clients.items()}
-    # Discord — то же самое: свой бот на контур. Web process sends Discord
-    # replies via REST; receiving is the gateway worker.
-    for tournament, token in settings.discord_tokens().items():
-        adapters[f"discord:{tournament}"] = DiscordAdapter(
-            DiscordClient(token, settings.discord_socks_proxy)
-        )
+    app.state.mock_channels = None
+    if settings.support_channel_mode == "mock":
+        # Локальный демо-режим: ни одного настоящего бота. Сначала проверка,
+        # что окружение безопасно, — иначе приложение не стартует.
+        assert_demo_safe(settings)
+        mock_log = MockChannelLog()
+        app.state.mock_channels = mock_log
+        tg_clients: dict = {}
+        adapters: dict = build_mock_adapters(TOURNAMENTS, mock_log)
+        logger.warning("SUPPORT_CHANNEL_MODE=mock: real Telegram/Discord adapters are disabled")
+    else:
+        tg_clients = {
+            t: TelegramClient(token, settings.telegram_socks_proxy)
+            for t, token in settings.telegram_tokens().items()
+        }
+        adapters = {f"telegram:{t}": TelegramAdapter(c) for t, c in tg_clients.items()}
+        # Discord — то же самое: свой бот на контур. Web process sends Discord
+        # replies via REST; receiving is the gateway worker.
+        for tournament, token in settings.discord_tokens().items():
+            adapters[f"discord:{tournament}"] = DiscordAdapter(
+                DiscordClient(token, settings.discord_socks_proxy)
+            )
     invite_repo = InviteRepository(db)
     broadcast_repo = BroadcastRepository(db)
     push_subscriptions = PushSubscriptionRepository(db)
@@ -412,6 +427,7 @@ def create_app() -> FastAPI:
     app.include_router(comments.router)
     app.include_router(csat_api.router)
     app.include_router(judge_api.router)
+    app.include_router(demo_api.router)
     app.include_router(tickets.router)
     app.include_router(stats.router)
     app.include_router(shift.router)

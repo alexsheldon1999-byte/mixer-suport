@@ -258,3 +258,139 @@ def test_mock_endpoints_simulate_a_reply_end_to_end(jenv):
                       json={"tournament": "super_mixer", "update": {"message": mock_reply(GROUP, target)}})
     assert res.json()["consumed"] is True
     assert len(row(jenv, "SELECT * FROM judge_remarks")) == 1
+
+
+# ------------------------------------------------- исправление №1: журнал выключен
+def _jobs(env):
+    return row(env, "SELECT kind, state, attempts FROM judge_outbox ORDER BY id")
+
+
+def test_logging_off_before_question_publishes_nothing(jenv):
+    jenv["client"].app.state.settings.set("judge_telegram_enabled", False)
+    request = ask(jenv).json()["request"]
+    _publish(jenv)
+    assert jenv["mock"].sent == [] and _jobs(jenv) == []
+    # Судейский процесс при этом работает: ответ, пауза, уведомления.
+    assert answer(jenv, request["id"]).status_code == 200
+    assert row(jenv, "SELECT end_reason FROM ticket_time_intervals") == [{"end_reason": "answered"}]
+    assert row(jenv, "SELECT COUNT(*) AS n FROM judge_notifications WHERE kind = 'answer'")[0]["n"] >= 1
+
+
+def test_pending_jobs_pause_and_resume_without_duplicates(jenv):
+    settings = jenv["client"].app.state.settings
+    ask(jenv)
+    settings.set("judge_telegram_enabled", False)
+    _publish(jenv)
+    _publish(jenv)
+    assert jenv["mock"].sent == []
+    assert _jobs(jenv) == [{"kind": "question", "state": "pending", "attempts": 0}]
+
+    settings.set("judge_telegram_enabled", True)
+    _publish(jenv)
+    _publish(jenv)
+    assert len(jenv["mock"].sent) == 1
+    assert _jobs(jenv) == [{"kind": "question", "state": "sent", "attempts": 1}]
+
+
+def test_logging_switched_off_between_claim_and_send(jenv):
+    """Задание уже захвачено, но запрос в Telegram ещё не начат — отправки нет,
+    задание возвращается в очередь, попытка не засчитывается."""
+    judge = jenv["judge"]
+    settings = jenv["client"].app.state.settings
+    ask(jenv)
+    original = judge.repo.claim_outbox
+
+    def claim_then_disable(*args, **kwargs):
+        claimed = original(*args, **kwargs)
+        settings.set("judge_telegram_enabled", False)
+        return claimed
+
+    judge.repo.claim_outbox = claim_then_disable
+    judge.run_once()
+    judge.repo.claim_outbox = original
+    assert jenv["mock"].sent == []
+    assert _jobs(jenv) == [{"kind": "question", "state": "pending", "attempts": 0}]
+    settings.set("judge_telegram_enabled", True)
+    judge.run_once()
+    assert len(jenv["mock"].sent) == 1
+
+
+# ------------------------------------------------- исправление №7: порядок публикаций
+def test_answer_waits_for_its_question_to_be_published(jenv):
+    jenv["mock"].fail = urllib.error.URLError("нет сети")
+    request = ask(jenv).json()["request"]
+    _publish(jenv)                                  # вопрос — повтор позже
+    jenv["mock"].fail = None                        # сеть вернулась, но срок повтора не настал
+    answer(jenv, request["id"])
+    _publish(jenv)                                  # ответ не обгоняет вопрос
+    assert jenv["mock"].sent == []
+    assert [j["kind"] for j in _jobs(jenv) if j["state"] == "pending"] == ["question", "judge_answer"]
+
+    jenv["clock"].advance(minutes=5)
+    _publish(jenv)
+    _publish(jenv)
+    question, reply = jenv["mock"].sent
+    assert "Новый вопрос" in question["text"] and reply["reply_to"] == question["message_id"]
+
+
+def test_answer_after_failed_question_is_published_standalone(jenv):
+    jenv["mock"].fail = urllib.error.HTTPError("u", 403, "forbidden", {}, None)
+    request = ask(jenv, text="Почему поражение?").json()["request"]
+    _publish(jenv)
+    assert _jobs(jenv)[0]["state"] == "failed"
+    jenv["mock"].fail = None
+    answer(jenv, request["id"], "Пункт 6.3")
+    _publish(jenv)
+    [standalone] = jenv["mock"].sent
+    assert standalone["reply_to"] is None
+    assert "Ответ судьи" in standalone["text"] and "Почему поражение?" in standalone["text"]
+
+
+def test_answer_after_unknown_question_does_not_resend_the_question(jenv):
+    jenv["mock"].fail = TimeoutError()
+    request = ask(jenv).json()["request"]
+    _publish(jenv)
+    assert _jobs(jenv)[0]["state"] == "unknown"
+    jenv["mock"].fail = None
+    answer(jenv, request["id"])
+    _publish(jenv)
+    _publish(jenv)
+    [only] = jenv["mock"].sent
+    assert "Ответ судьи" in only["text"] and only["reply_to"] is None
+
+
+def test_waiting_answer_does_not_block_other_tickets(jenv):
+    from tests.conftest import seed_ticket
+
+    client = jenv["client"]
+    jenv["mock"].fail = urllib.error.URLError("нет сети")
+    first = ask(jenv).json()["request"]
+    _publish(jenv)
+    answer(jenv, first["id"])
+    jenv["mock"].fail = None
+    other = seed_ticket(client, user_id="66", msg_id="o")
+    client.post(f"/api/tickets/{other.id}/claim")
+    client.post(f"/api/tickets/{other.id}/reply", json={"text": "смотрю"})
+    ask(jenv, ticket_id=other.id, text="Второй тикет")
+    _publish(jenv)  # вопрос первого ещё в паузе повтора, второй тикет идёт
+    assert [m["text"].count("Второй тикет") for m in jenv["mock"].sent] == [1]
+
+
+def test_queue_order_survives_a_restart(jenv):
+    from app.services.judge import JudgeService
+    from app.storage.judge import JudgeRepository
+
+    jenv["mock"].fail = urllib.error.URLError("нет сети")
+    request = ask(jenv).json()["request"]
+    _publish(jenv)
+    answer(jenv, request["id"])
+    state = jenv["client"].app.state
+    restarted = JudgeService(JudgeRepository(state.db), state.settings, clock=jenv["clock"])
+    restarted.mock = restarted.transport = jenv["mock"]
+    jenv["mock"].fail = None
+    jenv["clock"].advance(minutes=5)
+    restarted.run_once()
+    restarted.run_once()
+    question, reply = jenv["mock"].sent
+    assert reply["reply_to"] == question["message_id"] and question["tournament"] == "super_mixer"
+    assert "Вопрос №1" in question["text"] and "Вопрос №1" in reply["text"]

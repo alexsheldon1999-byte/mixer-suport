@@ -30,6 +30,9 @@ def make_user(client, username, role="cm", name=None):
     login(client, SUPERUSER, SUPERUSER_PASSWORD)
     user = client.post("/api/cms", json={"username": username, "password": "pass-word-123",
                                           "display_name": name or username, "role": role}).json()
+    # Тесты переключают пользователей одним клиентом, и старые сессии остаются
+    # живыми: без снятия лимита повторный вход упирался бы в «одно устройство».
+    client.patch(f"/api/cms/{user['id']}", json={"max_sessions": 0})
     client.post("/api/auth/logout")
     return user
 

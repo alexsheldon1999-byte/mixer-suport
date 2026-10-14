@@ -146,6 +146,19 @@ class Settings(BaseSettings):
     # ссылки нет (локально не подставляем выдуманный боевой домен).
     panel_public_url: str = ""
 
+    # Каналы поддержки игроков: live — настоящие боты; mock — локальный
+    # демо-режим без сети (app/channels/mock.py). mock стартует только в
+    # заведомо безопасном окружении (app/core/demo.py), иначе приложение
+    # не поднимется.
+    support_channel_mode: str = "live"
+
+    @field_validator("support_channel_mode")
+    @classmethod
+    def check_support_mode(cls, value: str) -> str:
+        if value not in ("live", "mock"):
+            raise ValueError("support_channel_mode must be live or mock")
+        return value
+
     @field_validator("judge_telegram_mode")
     @classmethod
     def check_judge_mode(cls, value: str) -> str:

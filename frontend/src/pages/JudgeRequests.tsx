@@ -5,7 +5,7 @@ import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 
 import { FormattedText } from "@/components/FormattedText";
-import { JudgeRequestBody, dateTime, requestState } from "@/components/JudgeRequests";
+import { JudgeRequestBody, dateTime, requestLabel, requestState } from "@/components/JudgeRequests";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -111,9 +111,11 @@ export default function JudgeRequests() {
                     >
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="font-mono font-medium">{r.ticket_code ?? `#${r.ticket_id}`}</span>
+                        <span className="text-muted-foreground">{requestLabel(r)}</span>
                         <Badge variant="outline">{tournamentName(r.tournament)}</Badge>
                         <Badge variant={state.variant}>{state.label}</Badge>
-                        {!!r.unread && <Badge variant="default">новое</Badge>}
+                        {/* «Новое» — персонально для этого судьи. */}
+                        {!!r.is_new && <Badge variant="default">новое</Badge>}
                         {!!r.remarks_new && (
                           <Badge variant="destructive"><MessageSquareWarning className="h-3 w-3" /> замечание</Badge>
                         )}
@@ -195,12 +197,23 @@ function RequestDetail({ id, onBack }: { id: number; onBack: () => void }) {
           {thread.map((r) => (
             <div key={r.id} className={cn("rounded-lg border p-3", r.id === request.id && "border-primary/50")}>
               <JudgeRequestBody request={r} thread={thread} />
-              {isJudge && r.remarks.filter((m) => m.status === "new").map((m) => (
-                <Button key={m.id} size="sm" variant="outline" className="mt-2 h-7"
-                  disabled={ack.isPending} onClick={() => ack.mutate(m.id)}>
-                  <Check className="h-3.5 w-3.5" /> Замечание прочитано
-                </Button>
-              ))}
+              {isJudge && r.remarks.filter((m) => m.status === "new").map((m) => {
+                // Сервер проверяет это сам; здесь — чтобы не показывать кнопку
+                // тому, кому она всё равно ответит отказом.
+                const allowed = r.answer?.judge_id === user?.user_id
+                  || m.delegate_judge_id === user?.user_id
+                  || r.answer?.judge_active === 0 || r.answer?.judge_active === false;
+                return allowed ? (
+                  <Button key={m.id} size="sm" variant="outline" className="mt-2 h-7"
+                    disabled={ack.isPending} onClick={() => ack.mutate(m.id)}>
+                    <Check className="h-3.5 w-3.5" /> Замечание прочитано
+                  </Button>
+                ) : (
+                  <p key={m.id} className="mt-2 text-xs text-muted-foreground">
+                    Замечание адресовано автору ответа ({r.answer?.judge_name ?? "судья"}).
+                  </p>
+                );
+              })}
             </div>
           ))}
 

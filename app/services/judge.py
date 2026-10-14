@@ -139,7 +139,8 @@ ERRORS = {
     "bad_parent": "Уточнять можно только вопрос, на который судья уже ответил.",
     "already_answered": "На этот вопрос уже ответили.",
     "cancelled": "Вопрос отменён — отвечать на него нельзя.",
-    "forbidden": "Отменить вопрос может только менеджер, который ведёт обращение, или супервайзер.",
+    "forbidden": "Отменить вопрос может только менеджер, за которым сейчас закреплено обращение, "
+                 "или супервайзер.",
     "too_long": "Текст слишком длинный.",
     "empty": "Текст не может быть пустым.",
 }
@@ -315,11 +316,13 @@ class JudgeService:
         reason = self._text(reason, REASON_MAX)
 
         def allowed(req: dict, ticket: dict | None) -> bool:
+            # Проверяется внутри транзакции отмены, по текущему закреплению.
+            # Авторство вопроса прав не даёт: после передачи тикета на другую
+            # смену вопрос ведёт новый ответственный. Тикет удалён по сроку
+            # хранения — отменить может только супервайзер.
             if user.role == "superuser":
                 return True
-            return user.role == "cm" and (
-                req["cm_id"] == user.id or (ticket is not None and ticket["assigned_cm_id"] == user.id)
-            )
+            return user.role == "cm" and ticket is not None and ticket["assigned_cm_id"] == user.id
 
         outcome = self.repo.cancel(request_id, user_id=user.id, reason=reason,
                                    now=_iso(self.clock()), owner_check=allowed)
@@ -409,7 +412,9 @@ class JudgeService:
         now = now or self.clock()
         config = self.config()
         result = {"recovered": self.repo.recover_stale_outbox(_iso(now)), "published": 0, "overdue": 0}
-        if self.transport is not None:
+        # Журнал в группе выключен — очередь стоит: задания не удаляются и
+        # продолжат с того же места, когда журнал включат снова.
+        if self.transport is not None and config.telegram_enabled:
             result["published"] = self.deliver(now, config)
         if config.overdue_notify:
             overdue = self.repo.overdue(_iso(now - timedelta(minutes=config.overdue_minutes)), _iso(now))
@@ -425,18 +430,30 @@ class JudgeService:
         for job in self.repo.claim_outbox(_iso(now), lease):
             context = {"_job": job["id"], "_request": job["judge_request_id"], "_kind": job["kind"],
                        "_tournament": job["tournament"]}
-            group = config.chats.get(job["tournament"])
+            # Настройку перечитываем перед каждой отправкой: супервайзер мог
+            # выключить журнал, пока задание стояло в захвате. Тогда оно
+            # возвращается в очередь, попытка не засчитывается. Запрос, уже
+            # переданный Telegram, отменить нельзя — его итог записывается.
+            current = self.config()
+            if not current.telegram_enabled:
+                self.repo.outbox_release(job)
+                continue
+            group = current.chats.get(job["tournament"])
             if group is None:
                 self.repo.outbox_failed(job, state="failed", error="для турнира не задана служебная группа",
                                         next_at=None, now=_iso(now))
                 continue
             reply_to = None
             if job["kind"] == "judge_answer":
+                # Ответ публикуется реплаем на вопрос. Вопрос точно не
+                # опубликован (failed, нет задания) или исход неизвестен
+                # (unknown) — ответ уходит самостоятельным сообщением с текстом
+                # вопроса; повторную карточку вопроса не шлём.
                 question = self.repo.question_message(job["judge_request_id"])
                 if question is not None and question["chat_id"] == group["chat_id"]:
                     reply_to = question["message_id"]
             try:
-                text = self._message_text(job, now)
+                text = self._message_text(job, now, standalone=reply_to is None)
                 message_id = self.transport.send(
                     tournament=job["tournament"], chat_id=group["chat_id"], text=text,
                     thread_id=group["thread_id"], reply_to=reply_to,
@@ -459,7 +476,7 @@ class JudgeService:
                 done += 1
         return done
 
-    def _message_text(self, job: dict, now: datetime) -> str:
+    def _message_text(self, job: dict, now: datetime, standalone: bool = False) -> str:
         """Текст служебного сообщения. Только то, что нужно для решения: код
         тикета, турнир, КМ, вопрос/ответ. Ни ника игрока, ни переписки.
         Всё пользовательское экранируется — бот шлёт с parse_mode=HTML."""
@@ -478,10 +495,11 @@ class JudgeService:
         code = e(request["ticket_code"] or f"#{request['ticket_id']}")
         link = f"\n\n<a href=\"{e(self.public_url)}/judge-requests?id={request['id']}\">Открыть вопрос в платформе</a>" \
             if self.public_url else ""
+        number = request_label(request)
         if job["kind"] == "question":
             title = "Уточнение для судей" if request["parent_request_id"] else "Новый вопрос судьям"
             return (
-                f"<b>{title}</b>\n\n"
+                f"<b>{title}</b> · {number}\n\n"
                 f"Турнир: {e(tournament_label(request['tournament']))}\n"
                 f"Тикет: {code}\n"
                 f"КМ: {e(request['cm_name'] or '—')}\n\n"
@@ -490,9 +508,12 @@ class JudgeService:
             )
         waited = (_parse(answer["created_at_utc"]) - _parse(request["created_at_utc"])).total_seconds()
         minutes = max(1, round(waited / 60))
+        question = (f"Турнир: {e(tournament_label(request['tournament']))}\n"
+                    f"Вопрос:\n{e(request['question_text'])}\n\n") if standalone else ""
         return (
-            f"<b>Ответ судьи</b>\n\n"
+            f"<b>Ответ судьи</b> · {number}\n\n"
             f"Тикет: {code}\n"
+            f"{question}"
             f"Судья: {e(answer['judge_name'] or '—')}\n\n"
             f"Ответ:\n{e(answer['answer_text'])}\n\n"
             f"Время ответа: {minutes} мин.\n"
@@ -512,6 +533,14 @@ class JudgeService:
             raise JudgeError("not_mock", "Доступно только при JUDGE_TELEGRAM_MODE=mock.")
         message = update.get("message") if isinstance(update.get("message"), dict) else update
         return self.handle_telegram_message(tournament, message)
+
+
+def request_label(request) -> str:
+    """«Вопрос №2» или «Уточнение №1 к вопросу №2» — то, что видит человек."""
+    number = request["question_no"] or request["round"]
+    if request["clarification_no"]:
+        return f"Уточнение №{request['clarification_no']} к вопросу №{number}"
+    return f"Вопрос №{number}"
 
 
 def mock_reply(chat_id: str, reply_to: str, *, user_id: int = 5001, text: str = "Проверьте пункт регламента",

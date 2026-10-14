@@ -126,3 +126,105 @@ def test_notification_belongs_to_its_owner(jenv):
     assert client.post(f"/api/judge-requests/notifications/{note_id}/read").status_code == 404  # не мне
     _as_judge(jenv)
     assert client.post(f"/api/judge-requests/notifications/{note_id}/read").status_code == 200
+
+
+# ------------------------------------------------- исправление №4: персональная новизна
+def _new_ids(client):
+    return [r["id"] for r in client.get("/api/judge-requests?view=new").json()["requests"]]
+
+
+def test_new_is_personal_per_judge(jenv):
+    client = jenv["client"]
+    make_user(client, "judge_irina", role="judge")
+    as_user(client, "cm_artem")
+    request = ask(jenv).json()["request"]
+
+    _as_judge(jenv)
+    assert _new_ids(client) == [request["id"]]
+    client.get(f"/api/judge-requests/{request['id']}")
+    client.get(f"/api/judge-requests/{request['id']}")  # повторное открытие
+    assert _new_ids(client) == []
+
+    as_user(client, "judge_irina", role="judge")
+    assert _new_ids(client) == [request["id"]]  # чужой просмотр не снимает отметку
+    client.get(f"/api/judge-requests/{request['id']}")
+    assert _new_ids(client) == []
+    viewed = row(jenv, "SELECT actor_user_id FROM judge_events WHERE event = 'viewed'")
+    assert len(viewed) == 2  # по одной отметке на судью
+
+
+# ------------------------------------------------- исправление №5: подтверждение замечаний
+def _remark(env):
+    from app.services.judge import mock_reply
+
+    from tests.judge_support import GROUP
+
+    as_user(env["client"], "cm_artem")  # make_user выше разлогинил клиента
+    request = ask(env).json()["request"]
+    env["judge"].run_once()
+    answer(env, request["id"])
+    env["judge"].run_once()
+    target = next(m for m in env["mock"].sent if "Ответ судьи" in m["text"])
+    env["judge"].handle_telegram_message("super_mixer", mock_reply(GROUP, target["message_id"]))
+    return request, row(env, "SELECT * FROM judge_remarks")[0]
+
+
+def test_only_the_answer_author_acknowledges(jenv):
+    client = jenv["client"]
+    make_user(client, "judge_irina", role="judge")
+    _request, remark = _remark(jenv)
+    intervals_before = row(jenv, "SELECT * FROM ticket_time_intervals")
+
+    as_user(client, "judge_irina", role="judge")
+    assert client.post(f"/api/judge-remarks/{remark['id']}/acknowledge").status_code == 403
+    assert row(jenv, "SELECT status FROM judge_remarks")[0]["status"] == "new"
+
+    _as_judge(jenv)
+    assert client.post(f"/api/judge-remarks/{remark['id']}/acknowledge").json()["acknowledged"] is True
+    assert client.post(f"/api/judge-remarks/{remark['id']}/acknowledge").json()["acknowledged"] is False
+    stored = row(jenv, "SELECT * FROM judge_remarks")[0]
+    assert (stored["acknowledged_as"], stored["acknowledged_by"]) == ("author", jenv["referee"]["id"])
+    assert stored["remark_text"] == remark["remark_text"]  # текст не тронут
+    assert row(jenv, "SELECT * FROM ticket_time_intervals") == intervals_before
+    assert len(row(jenv, "SELECT * FROM judge_events WHERE event = 'remark_acknowledged'")) == 1
+
+
+def test_supervisor_delegates_and_the_delegate_acknowledges(jenv):
+    client = jenv["client"]
+    irina = make_user(client, "judge_irina", role="judge")
+    _request, remark = _remark(jenv)
+    as_user(client, "judge_irina", role="judge")
+    # Подменить себя в запросе нельзя: полномочие только от супервайзера.
+    assert client.post(f"/api/judge-remarks/{remark['id']}/delegate",
+                       json={"judge_id": irina["id"], "reason": "сама себе"}).status_code == 403
+
+    client.post("/api/auth/logout")
+    login(client, SUPERUSER, SUPERUSER_PASSWORD)
+    assert client.post(f"/api/judge-remarks/{remark['id']}/delegate",
+                       json={"judge_id": irina["id"], "reason": "Михаил в отпуске"}).status_code == 200
+    as_user(client, "judge_irina", role="judge")
+    assert client.post(f"/api/judge-remarks/{remark['id']}/acknowledge").json()["acknowledged"] is True
+    [event] = row(jenv, "SELECT details, actor_user_id FROM judge_events WHERE event = 'remark_acknowledged'")
+    assert '"delegate"' in event["details"] and "Михаил в отпуске" in event["details"]
+    assert event["actor_user_id"] == irina["id"]
+
+
+def test_substitute_acknowledges_when_the_author_is_disabled(jenv):
+    client = jenv["client"]
+    irina = make_user(client, "judge_irina", role="judge")
+    _request, remark = _remark(jenv)
+    with client.app.state.db.connect() as conn:
+        conn.execute("UPDATE users SET is_active = 0 WHERE id = ?", (jenv["referee"]["id"],))
+    as_user(client, "judge_irina", role="judge")
+    assert client.post(f"/api/judge-remarks/{remark['id']}/acknowledge").json()["acknowledged"] is True
+    stored = row(jenv, "SELECT acknowledged_as, acknowledged_by FROM judge_remarks")[0]
+    assert stored == {"acknowledged_as": "substitute", "acknowledged_by": irina["id"]}
+
+
+def test_new_remark_after_viewing_is_a_separate_notification(jenv):
+    client = jenv["client"]
+    request, _remark_row = _remark(jenv)
+    _as_judge(jenv)
+    client.get(f"/api/judge-requests/{request['id']}")  # просмотр вопроса
+    unread = client.get("/api/judge-requests/notifications").json()["notifications"]
+    assert [n["kind"] for n in unread] == ["remark"]  # замечание не «прочиталось» просмотром

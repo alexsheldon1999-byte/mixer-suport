@@ -1697,6 +1697,8 @@ export interface JudgeAnswer {
   id: number;
   judge_id: number;
   judge_name: string | null;
+  /** Автор ответа отключён — подтвердить замечание может замещающий судья. */
+  judge_active?: number | boolean | null;
   answer_text: string;
   created_at_utc: string;
 }
@@ -1709,6 +1711,8 @@ export interface JudgeRemark {
   remark_text: string;
   status: "new" | "acknowledged";
   created_at_utc: string;
+  delegate_judge_id?: number | null;
+  acknowledged_as?: "author" | "delegate" | "substitute" | null;
 }
 
 export interface JudgeRequest {
@@ -1720,6 +1724,12 @@ export interface JudgeRequest {
   cm_name?: string | null;
   parent_request_id: number | null;
   round: number;
+  /** Сквозной номер самостоятельного вопроса в тикете. */
+  question_no: number | null;
+  /** 0 — сам вопрос, 1, 2 … — уточнения к нему. */
+  clarification_no: number;
+  /** Очередь судьи: этот судья вопрос ещё не открывал. */
+  is_new?: number | boolean;
   question_text: string;
   status: JudgeRequestStatus;
   created_at_utc: string;
@@ -1860,6 +1870,43 @@ export const getJudgeSettings = () => request<JudgeSettings>("/api/judge-request
 
 export const updateJudgeSettings = (patch: JudgeSettingsPatch) =>
   request<JudgeSettings>("/api/judge-requests/settings", { method: "PATCH", body: JSON.stringify(patch) });
+
+export const delegateRemark = (id: number, judgeId: number, reason: string) =>
+  request<{ delegated: boolean }>(`/api/judge-remarks/${id}/delegate`, {
+    method: "POST",
+    body: JSON.stringify({ judge_id: judgeId, reason }),
+  });
+
+export interface MockTelegramMessage {
+  tournament: string;
+  chat_id: string;
+  message_id: string;
+  thread_id: number | null;
+  reply_to: string | null;
+  text: string;
+}
+
+/** Только в режиме JUDGE_TELEGRAM_MODE=mock: что «ушло» в служебную группу. */
+export const getMockTelegram = () =>
+  request<{ sent: MockTelegramMessage[] }>("/api/judge-requests/mock/telegram");
+
+/** Имитация реплая участника группы на сообщение бота (только mock). */
+export const sendMockTelegramReply = (target: MockTelegramMessage, text: string, userId = 5001) =>
+  request<{ consumed: boolean }>("/api/judge-requests/mock/telegram-update", {
+    method: "POST",
+    body: JSON.stringify({
+      tournament: target.tournament,
+      update: {
+        message: {
+          message_id: Date.now() % 1_000_000_000,
+          from: { id: userId, is_bot: false, first_name: "Наблюдатель" },
+          chat: { id: Number(target.chat_id), type: "supergroup" },
+          reply_to_message: { message_id: Number(target.message_id) },
+          text,
+        },
+      },
+    }),
+  });
 
 export const retryJudgePublication = (jobId: number) =>
   request<{ ok: boolean }>(`/api/judge-requests/outbox/${jobId}/retry`, { method: "POST" });

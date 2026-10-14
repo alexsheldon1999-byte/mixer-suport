@@ -47,8 +47,8 @@ _STATUS = {
     "already_answered": status.HTTP_409_CONFLICT,
     "cancelled": status.HTTP_409_CONFLICT,
     "forbidden": status.HTTP_403_FORBIDDEN,
-    "too_long": status.HTTP_422_UNPROCESSABLE_ENTITY,
-    "empty": status.HTTP_422_UNPROCESSABLE_ENTITY,
+    "too_long": 422,
+    "empty": 422,
     "not_mock": status.HTTP_409_CONFLICT,
 }
 
@@ -403,10 +403,42 @@ def acknowledge_remark(
     user: User = Depends(require_judge),
     judge: JudgeService = Depends(get_judge),
 ) -> dict:
+    """Подтвердить замечание может автор ответа; замещающий — только если его
+    назначил супервайзер или автор отключён. Проверка — на сервере, по связи
+    замечание → ответ → судья, а не по данным запроса."""
     outcome = judge.repo.acknowledge_remark(remark_id, judge_id=user.id, now=utc_now_iso())
     if outcome == "not_found":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="замечание не найдено")
+    if outcome == "forbidden":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Замечание адресовано автору ответа. Подтвердить его может он "
+                                   "или назначенный супервайзером замещающий судья.")
     return {"acknowledged": outcome == "acknowledged"}
+
+
+class DelegatePayload(BaseModel):
+    judge_id: int
+    reason: str = Field(..., min_length=3, max_length=REASON_MAX)
+
+
+@router.post("/judge-remarks/{remark_id}/delegate")
+def delegate_remark(
+    remark_id: int,
+    payload: DelegatePayload,
+    su: User = Depends(require_superuser),
+    judge: JudgeService = Depends(get_judge),
+) -> dict:
+    """Назначить замещающего судью для подтверждения замечания (автор в
+    отпуске и т. п.). Причина и автор назначения пишутся в журнал."""
+    outcome = judge.repo.delegate_remark(remark_id, delegate_id=payload.judge_id, actor=su.id,
+                                         reason=payload.reason.strip(), now=utc_now_iso())
+    if outcome == "not_found":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="замечание не найдено")
+    if outcome == "already":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Замечание уже подтверждено.")
+    if outcome == "bad_delegate":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Замещающий — действующий судья.")
+    return {"delegated": True}
 
 
 __all__ = ["router", "compute_breakdown"]

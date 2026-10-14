@@ -116,6 +116,18 @@ class JudgeRepository:
                 if parent is None or parent["ticket_id"] != ticket_id or parent["status"] != "answered":
                     return "bad_parent", None
                 round_no = int(parent["round"]) + 1
+                # Уточнение — продолжение того же вопроса: его номер и
+                # следующий номер уточнения.
+                question_no = int(parent["question_no"])
+                clarification_no = int(parent["clarification_no"]) + 1
+            else:
+                # Сквозной номер самостоятельного вопроса в тикете. Под
+                # BEGIN IMMEDIATE: двое не получат один номер.
+                question_no = int(conn.execute(
+                    "SELECT COALESCE(MAX(question_no), 0) FROM judge_requests WHERE ticket_id = ?",
+                    (ticket_id,),
+                ).fetchone()[0]) + 1
+                clarification_no = 0
             if conn.execute(
                 "SELECT 1 FROM judge_requests WHERE ticket_id = ? AND status = 'open'", (ticket_id,)
             ).fetchone():
@@ -126,11 +138,13 @@ class JudgeRepository:
             cur = conn.execute(
                 """
                 INSERT INTO judge_requests (ticket_id, ticket_code, tournament, cm_id, original_shift_id,
-                    parent_request_id, round, question_text, created_at_utc, idempotency_key, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    parent_request_id, round, question_no, clarification_no, question_text, created_at_utc,
+                    idempotency_key, updated_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (ticket_id, ticket["ticket_code"], ticket["tournament"], cm_id,
-                 shift["id"] if shift else None, parent_id, round_no, text, now, idempotency_key, now),
+                 shift["id"] if shift else None, parent_id, round_no, question_no, clarification_no,
+                 text, now, idempotency_key, now),
             )
             request_id = int(cur.lastrowid)
             # Пауза начинается в момент сохранения вопроса — ни раньше, ни
@@ -263,24 +277,74 @@ class JudgeRepository:
             ).fetchone())
 
     def acknowledge_remark(self, remark_id: int, *, judge_id: int, now: str) -> str:
+        """Подтвердить замечание. Право — у автора ответа, у назначенного
+        супервайзером замещающего и (только пока автор отключён) у любого
+        действующего судьи как замещающего. Проверка — в той же транзакции.
+
+        'acknowledged' | 'already' | 'forbidden' | 'not_found'."""
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT m.*, a.judge_id AS author_id, u.is_active AS author_active
+                FROM judge_remarks m JOIN judge_answers a ON a.id = m.judge_answer_id
+                LEFT JOIN users u ON u.id = a.judge_id WHERE m.id = ?
+                """,
+                (remark_id,),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if row["status"] != "new":
+                return "already"
+            if judge_id == row["author_id"]:
+                role = "author"
+            elif row["delegate_judge_id"] is not None and judge_id == row["delegate_judge_id"]:
+                role = "delegate"
+            elif not row["author_active"]:
+                role = "substitute"
+            else:
+                return "forbidden"
+            conn.execute(
+                "UPDATE judge_remarks SET status = 'acknowledged', acknowledged_at_utc = ?, acknowledged_by = ?, "
+                "acknowledged_as = ? WHERE id = ? AND status = 'new'",
+                (now, judge_id, role, remark_id),
+            )
+            details = {"remark_id": remark_id, "as": role}
+            if role != "author":
+                details.update({"author_id": row["author_id"],
+                                "reason": row["delegation_reason"] if role == "delegate" else "автор ответа отключён"})
+            self._event(conn, int(row["judge_request_id"]), "remark_acknowledged", now, judge_id, details)
+            conn.execute(
+                "UPDATE judge_notifications SET read_at_utc = ? WHERE judge_remark_id = ? "
+                "AND user_id = ? AND read_at_utc IS NULL",
+                (now, remark_id, judge_id),
+            )
+            return "acknowledged"
+
+    def delegate_remark(self, remark_id: int, *, delegate_id: int, actor: int, reason: str, now: str) -> str:
+        """Супервайзер назначает замещающего судью для подтверждения замечания.
+        'delegated' | 'not_found' | 'already' | 'bad_delegate'."""
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM judge_remarks WHERE id = ?", (remark_id,)).fetchone()
             if row is None:
                 return "not_found"
-            cur = conn.execute(
-                "UPDATE judge_remarks SET status = 'acknowledged', acknowledged_at_utc = ?, acknowledged_by = ? "
-                "WHERE id = ? AND status = 'new'",
-                (now, judge_id, remark_id),
+            if row["status"] != "new":
+                return "already"
+            judge = conn.execute(
+                "SELECT 1 FROM users WHERE id = ? AND role = 'judge' AND is_active = 1", (delegate_id,)
+            ).fetchone()
+            if judge is None:
+                return "bad_delegate"
+            conn.execute(
+                "UPDATE judge_remarks SET delegate_judge_id = ?, delegated_by = ?, delegation_reason = ? WHERE id = ?",
+                (delegate_id, actor, reason, remark_id),
             )
-            if cur.rowcount:
-                self._event(conn, int(row["judge_request_id"]), "remark_acknowledged", now, judge_id,
-                            {"remark_id": remark_id})
-                conn.execute(
-                    "UPDATE judge_notifications SET read_at_utc = ? WHERE judge_remark_id = ? "
-                    "AND user_id = ? AND read_at_utc IS NULL",
-                    (now, remark_id, judge_id),
-                )
-            return "acknowledged" if cur.rowcount else "already"
+            self._event(conn, int(row["judge_request_id"]), "remark_delegated", now, actor,
+                        {"remark_id": remark_id, "delegate_id": delegate_id, "reason": reason})
+            self._notify(conn, [delegate_id], "remark", int(row["judge_request_id"]), None, now,
+                         remark_id=remark_id)
+            return "delegated"
 
     # ------------------------------------------------------------ reads
     def get(self, request_id: int) -> dict | None:
@@ -300,7 +364,7 @@ class JudgeRepository:
         marks = ",".join("?" * len(request_ids))
         with self.db.connect() as conn:
             answers = conn.execute(
-                f"SELECT a.*, u.display_name AS judge_name FROM judge_answers a "
+                f"SELECT a.*, u.display_name AS judge_name, u.is_active AS judge_active FROM judge_answers a "
                 f"LEFT JOIN users u ON u.id = a.judge_id WHERE a.judge_request_id IN ({marks})",
                 request_ids,
             ).fetchall()
@@ -335,8 +399,11 @@ class JudgeRepository:
         elif view == "remarks":
             where.append("EXISTS (SELECT 1 FROM judge_remarks m WHERE m.judge_request_id = r.id)")
         if view == "new":
+            # «Новое» — персонально: просмотр одним судьёй не снимает отметку
+            # у другого. Отметка просмотра пишется по одной на судью.
             where.append("NOT EXISTS (SELECT 1 FROM judge_events e WHERE e.judge_request_id = r.id "
-                         "AND e.event = 'viewed')")
+                         "AND e.event = 'viewed' AND e.actor_user_id = ?)")
+            params.append(user_id)
         if tournament:
             where.append("r.tournament = ?")
             params.append(tournament)
@@ -351,12 +418,15 @@ class JudgeRepository:
                   (SELECT COUNT(*) FROM judge_remarks m WHERE m.judge_request_id = r.id) AS remarks_total,
                   (SELECT COUNT(*) FROM judge_remarks m WHERE m.judge_request_id = r.id
                      AND m.status = 'new') AS remarks_new
+                  ,
+                  NOT EXISTS (SELECT 1 FROM judge_events e WHERE e.judge_request_id = r.id
+                     AND e.event = 'viewed' AND e.actor_user_id = ?) AS is_new
                 FROM judge_requests r LEFT JOIN users u ON u.id = r.cm_id
                 {clause}
                 ORDER BY r.created_at_utc {direction}, r.id {direction}
                 LIMIT ?
                 """,
-                (user_id, *params, limit),
+                (user_id, user_id, *params, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -462,8 +532,17 @@ class JudgeRepository:
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             ids = [int(r["id"]) for r in conn.execute(
-                "SELECT id FROM judge_outbox WHERE state = 'pending' AND COALESCE(next_attempt_at_utc, '') <= ? "
-                "ORDER BY id LIMIT ?",
+                """
+                SELECT o.id FROM judge_outbox o
+                WHERE o.state = 'pending' AND COALESCE(o.next_attempt_at_utc, '') <= ?
+                  -- Ответ не обгоняет свой вопрос: пока вопрос ждёт или
+                  -- отправляется, ответ того же вопроса стоит. Остальные
+                  -- вопросы и тикеты это не задерживает.
+                  AND NOT (o.kind = 'judge_answer' AND EXISTS (
+                      SELECT 1 FROM judge_outbox q WHERE q.kind = 'question'
+                         AND q.judge_request_id = o.judge_request_id AND q.state IN ('pending', 'sending')))
+                ORDER BY o.id LIMIT ?
+                """,
                 (now, limit),
             ).fetchall()]
             claimed = []
@@ -476,6 +555,22 @@ class JudgeRepository:
                 if cur.rowcount:
                     claimed.append(dict(conn.execute("SELECT * FROM judge_outbox WHERE id = ?", (job_id,)).fetchone()))
             return claimed
+
+    def outbox_release(self, job: dict) -> bool:
+        """Вернуть захваченное, но не начатое задание в очередь (журнал в
+        группе выключили между захватом и отправкой). Попытка не засчитывается."""
+        with self.db.connect() as conn:
+            return conn.execute(
+                "UPDATE judge_outbox SET state = 'pending', attempts = MAX(attempts - 1, 0), attempt_id = NULL, "
+                "lease_until_utc = NULL WHERE id = ? AND attempt_id = ? AND state = 'sending'",
+                (job["id"], job["attempt_id"]),
+            ).rowcount > 0
+
+    def question_job(self, request_id: int) -> dict | None:
+        with self.db.connect() as conn:
+            return _row(conn.execute(
+                "SELECT * FROM judge_outbox WHERE kind = 'question' AND judge_request_id = ?", (request_id,)
+            ).fetchone())
 
     def recover_stale_outbox(self, now: str) -> int:
         """Захваченная публикация без живого обработчика → unknown: сообщение
